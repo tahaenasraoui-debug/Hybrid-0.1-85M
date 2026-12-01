@@ -55,14 +55,22 @@ int main(int argc, char** argv) {
     std::cout << "  - Max Sequence Length: " << engine.header.max_seq_len << std::endl;
     std::cout << "  - OpenMP Threads: " << omp_get_max_threads() << std::endl;
 
-    // Test prompt (simulate Qwen token IDs)
-    std::vector<int> prompt = {151644, 872, 198, 108386, 151645, 198, 151644, 77091, 198}; // Standard Qwen chat template tokens
+    // Test prompt (wrap to vocab_size when running smaller synthetic binaries)
+    std::vector<int> prompt = {151644, 872, 198, 108386, 151645, 198, 151644, 77091, 198};
+    int vocab = static_cast<int>(engine.header.vocab_size);
+    for (int& tok : prompt) {
+        tok = (vocab > 0) ? (tok % vocab) : 0;
+    }
     std::cout << "\n[Warmup] Ingesting prompt of " << prompt.size() << " tokens..." << std::endl;
 
     engine.reset_cache();
-    int next_tok = -1;
+    int next_tok = 0;
     for (int tok : prompt) {
         next_tok = engine.forward_token(tok, true);
+    }
+    if (next_tok < 0) {
+        std::cerr << "Error: Warmup forward_token failed (vocab_size=" << vocab << ")" << std::endl;
+        return 1;
     }
     std::cout << "Ingested. KV Cache valid length: " << engine.get_seq_len() 
               << " | Initial greedy prediction: " << next_tok << std::endl;
