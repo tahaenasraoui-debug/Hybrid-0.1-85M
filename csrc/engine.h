@@ -105,6 +105,11 @@ struct KVCache {
     // Flat memory layout: [n_layers, 2 (k,v), max_seq_len, n_kv_heads, head_dim]
     float* data = nullptr;
 
+    KVCache() = default;
+    ~KVCache() { free_mem(); }
+    KVCache(const KVCache&) = delete;
+    KVCache& operator=(const KVCache&) = delete;
+
     bool init(int layers, int kv_heads, int h_dim, int max_len) {
         free_mem();
         n_layers = layers;
@@ -177,6 +182,8 @@ public:
 
     HybridInferenceEngine();
     ~HybridInferenceEngine();
+    HybridInferenceEngine(const HybridInferenceEngine&) = delete;
+    HybridInferenceEngine& operator=(const HybridInferenceEngine&) = delete;
 
     void free_buffers();
     bool load_from_binary(const std::string& bin_path);
