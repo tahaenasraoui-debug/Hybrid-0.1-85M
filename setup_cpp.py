@@ -40,7 +40,8 @@ def _host_supports_avx2_fma() -> bool:
     return _compiler_supports(["-mavx2", "-mfma", "-march=native"])
 
 
-extra_compile_args = ["-O3", "-std=c++17"]
+cxx_std = "-std=c++20" if _compiler_supports(["-std=c++20"]) else "-std=c++17"
+extra_compile_args = ["-O3", cxx_std]
 extra_link_args: list[str] = []
 
 if os.environ.get("HYBRID_PORTABLE", "0") != "1" and _host_supports_avx2_fma():
