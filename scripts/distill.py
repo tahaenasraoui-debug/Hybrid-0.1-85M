@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Optional
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -115,8 +116,16 @@ def compute_distillation_loss(
     loss_type: str = "forward_kl",
     temperature: float = 1.5,
     top_k: int = 64,
+    loss_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Computes Forward KL, Reverse KL, or SFT (top-1 teacher Cross-Entropy) loss."""
+    if loss_mask is not None:
+        mask = loss_mask.bool()
+        if mask.sum() == 0:
+            return draft_logits.sum() * 0.0
+        draft_logits = draft_logits[mask]
+        target_logits = target_logits[mask]
+
     k = min(top_k, target_logits.size(-1))
     top_target, top_idx = torch.topk(target_logits, k=k, dim=-1)
 
@@ -128,21 +137,23 @@ def compute_distillation_loss(
             targets.reshape(-1),
         )
 
-    gathered_draft = torch.gather(draft_logits, -1, top_idx).float()
-    top_target = top_target.float()
-
-    p_target = F.softmax(top_target / temperature, dim=-1)
-    log_p_target = F.log_softmax(top_target / temperature, dim=-1)
-    log_q_draft = F.log_softmax(gathered_draft / temperature, dim=-1)
-
     if loss_type == "forward_kl":
-        # Mode-covering: E_p [ log p - log q ]
+        # Mode-covering: full-vocab log_softmax for draft so off-top-k logits are penalized
+        log_q_full = F.log_softmax(draft_logits.float() / temperature, dim=-1)
+        log_q_draft = torch.gather(log_q_full, -1, top_idx)
+        top_target_f = top_target.float()
+        p_target = F.softmax(top_target_f / temperature, dim=-1)
+        log_p_target = F.log_softmax(top_target_f / temperature, dim=-1)
         kl = (p_target * (log_p_target - log_q_draft)).sum(dim=-1).mean()
         return (temperature**2) * kl
     elif loss_type == "reverse_kl":
-        # Mode-seeking: E_q [ log q - log p ]
-        q_draft = F.softmax(gathered_draft / temperature, dim=-1)
-        kl = (q_draft * (log_q_draft - log_p_target)).sum(dim=-1).mean()
+        # Mode-seeking: full-vocab E_q [ log q - log p ]
+        draft_scaled = draft_logits.float() / temperature
+        target_scaled = target_logits.float() / temperature
+        q_full = F.softmax(draft_scaled, dim=-1)
+        log_q_full = F.log_softmax(draft_scaled, dim=-1)
+        log_p_full = F.log_softmax(target_scaled, dim=-1)
+        kl = (q_full * (log_q_full - log_p_full)).sum(dim=-1).mean()
         return (temperature**2) * kl
     else:
         raise ValueError(

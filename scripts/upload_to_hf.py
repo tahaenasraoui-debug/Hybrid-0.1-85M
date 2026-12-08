@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Optional
 from huggingface_hub import HfApi
 
 # Ensure project root is in sys.path
@@ -24,8 +25,15 @@ if PROJECT_ROOT not in sys.path:
 from config import get_qwen_85m_config
 
 
-def upload(repo_id: str, checkpoint_path: str):
-    api = HfApi()
+def upload(
+    repo_id: str,
+    checkpoint_path: str,
+    token: Optional[str] = None,
+    target_model: str = "Qwen/Qwen2.5",
+    training_summary: str = "Knowledge distillation (Full-Vocab Forward KL + CE) aligned to Qwen2.5",
+):
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    api = HfApi(token=resolved_token)
 
     print(f"Creating / verifying Hugging Face repository: {repo_id}...")
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
@@ -45,7 +53,7 @@ def upload(repo_id: str, checkpoint_path: str):
         "max_seq_len": cfg.max_seq_len,
         "rope_theta": cfg.rope_theta,
         "tie_embeddings": cfg.tie_embeddings,
-        "target_model_family": "Qwen/Qwen2.5",
+        "target_model_family": target_model,
     }
     config_file = os.path.join(PROJECT_ROOT, "config.json")
     with open(config_file, "w") as f:
@@ -83,7 +91,7 @@ When paired in a heterogeneous speculative decoding setup (running Hybrid-0.1-85
 - **Activations:** SwiGLU (hidden_dim = 1280)
 - **Positional Encoding:** RoPE (Rotary Position Embeddings, theta = 1,000,000)
 - **Tokenizer:** Exact Qwen2.5 BPE (`vocab_size = 151,936`, tied embeddings)
-- **Training:** SFT on 67,000 conversational instruction pairs (15,000 steps, final loss: 1.01)
+- **Training:** __TRAINING_SUMMARY__
 
 ## Speculative Decoding Usage
 ```python
@@ -112,7 +120,7 @@ print(output["text"])
 """
     hf_readme_file = os.path.join(PROJECT_ROOT, "HF_MODEL_CARD.md")
     with open(hf_readme_file, "w") as f:
-        f.write(hf_readme)
+        f.write(hf_readme.replace("__TRAINING_SUMMARY__", training_summary))
 
     print(f"\n[1/3] Uploading model checkpoint: {checkpoint_path}...")
     api.upload_file(
@@ -152,12 +160,35 @@ print(output["text"])
 
 def main():
     parser = argparse.ArgumentParser(description="Upload 85M Draft Model to Hugging Face")
-    parser.add_argument("--repo-id", type=str, default="Tahary/Hybrid-0.1-85M", help="HF repo name (default: Tahary/Hybrid-0.1-85M)")
+    parser.add_argument(
+        "--repo-id",
+        type=str,
+        default="Tahary/Hybrid-0.1-85M",
+        help="HF repo name (default: Tahary/Hybrid-0.1-85M)",
+    )
     parser.add_argument(
         "--checkpoint",
         type=str,
         default="checkpoints_qwen7b_draft/final_trained_draft_85m.pt",
         help="Path to trained .pt file",
+    )
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Optional Hugging Face write token (falls back to HF_TOKEN env var or cached login)",
+    )
+    parser.add_argument(
+        "--target-model",
+        type=str,
+        default="Qwen/Qwen2.5",
+        help="Target teacher model identifier recorded in config.json",
+    )
+    parser.add_argument(
+        "--training-summary",
+        type=str,
+        default="Knowledge distillation (Full-Vocab Forward KL + CE) aligned to Qwen2.5",
+        help="Short training description written to the Hugging Face model card",
     )
     args = parser.parse_args()
 
@@ -165,7 +196,13 @@ def main():
         print(f"Error: Checkpoint not found at '{args.checkpoint}'")
         sys.exit(1)
 
-    upload(args.repo_id, args.checkpoint)
+    upload(
+        args.repo_id,
+        args.checkpoint,
+        token=args.token,
+        target_model=args.target_model,
+        training_summary=args.training_summary,
+    )
 
 
 if __name__ == "__main__":

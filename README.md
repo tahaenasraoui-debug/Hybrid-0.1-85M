@@ -2,6 +2,7 @@
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.5%2Bcu121-EE4C2C.svg?style=flat&logo=pytorch)](https://pytorch.org)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-Tahary%2FHybrid--0.1--85M-yellow.svg)](https://huggingface.co/Tahary/Hybrid-0.1-85M)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tahaenasraoui-debug/Hybrid-0.1-85M/blob/main/notebooks/train_hybrid_85m_colab.ipynb)
 [![Target Family](https://img.shields.io/badge/Target_Family-Qwen2.5-blue.svg)](https://huggingface.co/Qwen)
 [![CI](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/actions/workflows/ci.yml/badge.svg)](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -43,6 +44,20 @@ tokenizer.apply_chat_template(
 2. **Reverse KL Divergence (Mode-Seeking):**
    $$D_{\text{KL}}(Q_{\text{draft}} \parallel P_{\text{target}}) = \sum_{x \in \mathcal{V}} Q_{\text{draft}}(x) \log \left( \frac{Q_{\text{draft}}(x)}{P_{\text{target}}(x)} \right)$$
 3. **Supervised Fine-Tuning (Prompt-Masked Cross-Entropy):** Standard next-token prediction over assistant completion tokens only.
+
+### Google Colab Distillation (`notebooks/train_hybrid_85m_colab.ipynb` & `scripts/distill_colab.py`)
+For training on Google Colab GPUs (T4, L4, or A100), open [`notebooks/train_hybrid_85m_colab.ipynb`](notebooks/train_hybrid_85m_colab.ipynb) or invoke `scripts/distill_colab.py` directly:
+* **Full-Vocabulary Normalization + Ground-Truth CE:** Computes `log_softmax` across the entire 151,936-token vocabulary before gathering the teacher's top-$k$ probabilities, combined with assistant-only Cross-Entropy (`loss_mask` over assistant turns).
+* **Hardware Auto-Configuration:** Automatically selects BF16 (L4/A100) or FP16 (T4), batch size, sequence length, and 4-bit NF4 teacher quantization based on target model size and available VRAM.
+* **Drive Checkpointing & HF Resume:** Initializes from [`Tahary/Hybrid-0.1-85M`](https://huggingface.co/Tahary/Hybrid-0.1-85M), saves atomic checkpoints to Google Drive (`latest_draft.pt`, `best_draft_85m.pt`, `training_state.pt`), streams public datasets (`ultrachat_200k`, `alpaca-cleaned`, `databricks-dolly-15k`), and runs periodic speculative acceptance checks via `SpeculativeEngine`.
+
+```bash
+python scripts/distill_colab.py \
+  --target Qwen/Qwen2.5-1.5B-Instruct \
+  --output_dir /content/drive/MyDrive/Hybrid-0.1-85M/run1 \
+  --dataset ultrachat \
+  --max_steps 3000
+```
 
 ## 3. Speculative Decoding Engine (`src/speculative.py`)
 

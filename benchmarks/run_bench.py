@@ -23,8 +23,6 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 
@@ -172,8 +170,10 @@ def main():
     parser.add_argument("--max_tokens", type=int, default=64, help="Max tokens to generate per prompt")
     parser.add_argument("--device", type=str, default=None, help="Device to benchmark on (cuda or cpu)")
     parser.add_argument("--k_values", type=int, nargs="+", default=[2, 3, 4, 5, 6], help="List of lookahead k values")
+    parser.add_argument("--offline", action="store_true", help="Load models from local Hugging Face cache only")
     args = parser.parse_args()
 
+    local_only = args.offline or (os.environ.get("HF_HUB_OFFLINE") == "1")
     device = args.device or str(get_compatible_device())
     print("============================================================")
     print("  Speculative Decoding Empirical Benchmarks")
@@ -181,7 +181,7 @@ def main():
     print("============================================================")
 
     # 1. Load Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.target, trust_remote_code=True, local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.target, trust_remote_code=True, local_files_only=local_only)
 
     # 2. Load Target Model (in 4-bit on CUDA to ensure resident VRAM < 2.8GB)
     print("Loading Target Model...")
@@ -189,15 +189,15 @@ def main():
         try:
             bnb_config = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
             target_model = AutoModelForCausalLM.from_pretrained(
-                args.target, quantization_config=bnb_config, device_map="auto", local_files_only=True
+                args.target, quantization_config=bnb_config, device_map="auto", local_files_only=local_only
             )
         except Exception:
             target_model = AutoModelForCausalLM.from_pretrained(
-                args.target, torch_dtype=torch.float16, local_files_only=True
+                args.target, torch_dtype=torch.float16, local_files_only=local_only
             ).to(device)
     else:
         target_model = AutoModelForCausalLM.from_pretrained(
-            args.target, torch_dtype=torch.float32, local_files_only=True
+            args.target, torch_dtype=torch.float32, local_files_only=local_only
         ).to(device)
     target_model.eval()
 
@@ -212,7 +212,7 @@ def main():
 
     if os.path.exists(ckpt_path):
         print(f"Loading checkpoint from: {ckpt_path}")
-        ckpt = torch.load(ckpt_path, map_location=device)
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         draft_model.load_state_dict(ckpt["model_state_dict"])
     else:
         print("Note: Checkpoint not found; using initialized weights for architecture benchmarking.")
