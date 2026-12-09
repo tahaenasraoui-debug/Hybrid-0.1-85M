@@ -2,7 +2,6 @@
 
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.5%2Bcu121-EE4C2C.svg?style=flat&logo=pytorch)](https://pytorch.org)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-Tahary%2FHybrid--0.1--85M-yellow.svg)](https://huggingface.co/Tahary/Hybrid-0.1-85M)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tahaenasraoui-debug/Hybrid-0.1-85M/blob/main/notebooks/train_hybrid_85m_colab.ipynb)
 [![Target Family](https://img.shields.io/badge/Target_Family-Qwen2.5-blue.svg)](https://huggingface.co/Qwen)
 [![CI](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/actions/workflows/ci.yml/badge.svg)](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
