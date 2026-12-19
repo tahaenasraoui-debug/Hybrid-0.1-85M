@@ -60,7 +60,7 @@ python scripts/distill_colab.py \
 
 ## 3. Speculative Decoding Engine (`src/speculative.py`)
 
-### 1. Memory Budget (< 2.8 GB VRAM)
+### 1. Memory Budget (< 2.79 GB VRAM)
 * Target model loaded in **4-bit NF4** (`~1.0 GB`).
 * Draft model in **FP16** (`~170 MB`).
 * `max_seq_len <= 2048` bounded context.
