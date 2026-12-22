@@ -88,7 +88,20 @@ class SpeculativeEngine:
         tokenizer: Any,
         device: Optional[Union[str, torch.device]] = None,
         max_seq_len: int = 2048,
+        target_pad_to: int = 0,
     ):
+        """
+        target_pad_to: right-pad every target forward pass to at least this many tokens
+        (0 disables). Padding does not affect the result mathematically: attention is
+        causal, and padded positions are dropped from the logits and the KV cache.
+        (Low-precision kernels may still round differently.) It exists because bitsandbytes 4-bit layers use a slow kernel for short inputs on some
+        GPUs. On a GTX 1050 with Qwen2.5-1.5B, a 5-token pass takes ~1300 ms and a
+        16-token pass ~220 ms, so 16 is a good value there.
+        """
+        if target_pad_to < 0:
+            raise ValueError("target_pad_to must be >= 0.")
+        self.target_pad_to = target_pad_to
+
         if device is not None:
             dev = torch.device(device)
             if _is_quantized_or_dispatched(target_model):
@@ -159,6 +172,30 @@ class SpeculativeEngine:
             )
             return out.logits, out.past_key_values
 
+    def _to_tensor(self, token_ids: List[int]) -> torch.Tensor:
+        return torch.tensor([token_ids], dtype=torch.long, device=self.device)
+
+    @staticmethod
+    def _select_token(logits: torch.Tensor, temperature: float, top_p: float) -> int:
+        """Pick one token from a 1-D logits vector (argmax when temperature is 0)."""
+        if temperature <= 0.0:
+            return int(torch.argmax(logits).item())
+        probs = logits_to_probs(logits, temperature=temperature, top_p=top_p)
+        return int(torch.multinomial(probs, num_samples=1).item())
+
+    def _target_forward(self, token_ids: List[int], cache: Any) -> Tuple[torch.Tensor, Any]:
+        """
+        One target pass over token_ids, optionally right-padded to target_pad_to.
+        Returns logits of shape (len(token_ids), vocab) and a cache without padding.
+        """
+        n = len(token_ids)
+        cache_len = KVCacheManager.get_seq_len(cache)
+        padded_len = max(n, min(self.target_pad_to, self.max_seq_len - cache_len))
+        padded_ids = token_ids + [0] * (padded_len - n)
+        logits, cache = self._forward(self.target_model, self._to_tensor(padded_ids), cache)
+        cache = KVCacheManager.truncate_cache(cache, cache_len + n)
+        return logits[0, :n, :], cache
+
     @torch.no_grad()
     def generate(
         self,
@@ -186,45 +223,55 @@ class SpeculativeEngine:
         if not prompt_ids:
             raise ValueError("Prompt must contain at least one token.")
 
-        input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
-
         # 2. Prefill Phase (Single forward pass on prompt for both models)
-        target_logits, target_cache = self._forward(self.target_model, input_tensor, None)
+        target_logits, target_cache = self._target_forward(prompt_ids, None)
         if self.draft_model is self.target_model:
-            draft_logits = target_logits
             draft_cache = copy.deepcopy(target_cache)
         else:
-            draft_logits, draft_cache = self._forward(self.draft_model, input_tensor, None)
+            _, draft_cache = self._forward(self.draft_model, self._to_tensor(prompt_ids), None)
 
-        curr_target_logits = target_logits[0, -1, :]
-        curr_draft_logits = draft_logits[0, -1, :]
-
+        # `sequence` is the prompt plus everything generated. Its last token is always
+        # "pending": already emitted, but not yet fed to the target. Feeding it together
+        # with the next round's draft is what keeps each round to one target pass.
+        sequence: List[int] = list(prompt_ids)
         generated_ids: List[int] = []
         total_drafted = 0
         total_accepted = 0
         target_forward_passes = 1  # 1 prefill pass
         num_speculative_rounds = 0
 
-        while len(generated_ids) < max_new_tokens:
+        if max_new_tokens > 0:
+            first_token = self._select_token(target_logits[-1], temperature, top_p)
+            generated_ids.append(first_token)
+            sequence.append(first_token)
+
+        while 0 < len(generated_ids) < max_new_tokens:
+            if self.eos_token_id is not None and generated_ids[-1] == self.eos_token_id:
+                break
+
             base_len = KVCacheManager.get_seq_len(target_cache)
             remaining_seq = self.max_seq_len - base_len
             if remaining_seq <= 0:
                 break
 
-            actual_k = min(k, max_new_tokens - len(generated_ids), remaining_seq)
-            if actual_k <= 0:
-                break
-
-            num_speculative_rounds += 1
+            # Every round also yields one target token, and the pending token uses one
+            # cache slot, so neither budget can be spent entirely on draft tokens.
+            actual_k = max(0, min(k, max_new_tokens - len(generated_ids) - 1, remaining_seq - 1))
 
             # -----------------------------------------------------------------
             # Phase A: Autoregressive Drafting of K Candidate Tokens
             # -----------------------------------------------------------------
             draft_tokens: List[int] = []
             draft_probs_list: List[torch.Tensor] = []
-            step_draft_logits = curr_draft_logits
 
             for step_idx in range(actual_k):
+                # Feed whatever the draft has not seen yet: the pending token, the last
+                # draft token of a fully accepted round, or the previous candidate.
+                draft_len = KVCacheManager.get_seq_len(draft_cache)
+                unseen = (sequence + draft_tokens)[draft_len:]
+                draft_out, draft_cache = self._forward(self.draft_model, self._to_tensor(unseen), draft_cache)
+                step_draft_logits = draft_out[0, -1, :]
+
                 if temperature > 0.0:
                     step_probs = logits_to_probs(step_draft_logits, temperature=temperature, top_p=top_p)
                     d_tok = int(torch.multinomial(step_probs, num_samples=1).item())
@@ -234,162 +281,80 @@ class SpeculativeEngine:
 
                 # Confidence gating: stop drafting early if confidence drops below threshold
                 if confidence_threshold is not None and step_idx > 0:
-                    max_p = torch.max(step_probs).item()
-                    if max_p < confidence_threshold:
+                    if torch.max(step_probs).item() < confidence_threshold:
                         break
 
                 draft_tokens.append(d_tok)
-                draft_probs_list.append(step_probs.unsqueeze(0))
+                draft_probs_list.append(step_probs)
 
                 if self.eos_token_id is not None and d_tok == self.eos_token_id:
                     break
 
-                # Advance draft model by 1 token to produce logits for next candidate
-                d_tensor = torch.tensor([[d_tok]], dtype=torch.long, device=self.device)
-                out_draft_logits, draft_cache = self._forward(self.draft_model, d_tensor, draft_cache)
-                step_draft_logits = out_draft_logits[0, -1, :]
-
-            actual_draft_len = len(draft_tokens)
-            if actual_draft_len == 0:
-                # Fallback to standard target step
-                if temperature > 0.0:
-                    target_p = logits_to_probs(curr_target_logits, temperature=temperature, top_p=top_p)
-                    next_tok = int(torch.multinomial(target_p, num_samples=1).item())
-                else:
-                    next_tok = int(torch.argmax(curr_target_logits).item())
-
-                generated_ids.append(next_tok)
-                t_tensor = torch.tensor([[next_tok]], dtype=torch.long, device=self.device)
-                target_logits, target_cache = self._forward(self.target_model, t_tensor, target_cache)
-                draft_logits, draft_cache = self._forward(self.draft_model, t_tensor, draft_cache)
-                curr_target_logits = target_logits[0, -1, :]
-                curr_draft_logits = draft_logits[0, -1, :]
-                target_forward_passes += 1
-                if self.eos_token_id is not None and next_tok == self.eos_token_id:
-                    break
-                continue
-
-            total_drafted += actual_draft_len
-            draft_probs_tensor = torch.cat(draft_probs_list, dim=0)
-
             # -----------------------------------------------------------------
             # Phase B: Single Parallel Forward Pass on Target Model
             # -----------------------------------------------------------------
-            draft_tensor = torch.tensor([draft_tokens], dtype=torch.long, device=self.device)
-            target_out_logits, target_cache = self._forward(self.target_model, draft_tensor, target_cache)
+            # Row i of target_logits is the target's prediction for draft_tokens[i];
+            # the final row predicts the bonus token.
+            target_logits, target_cache = self._target_forward([sequence[-1]] + draft_tokens, target_cache)
             target_forward_passes += 1
-
-            # Target logits at position 0..K (where position 0 evaluates draft_tokens[0])
-            all_target_logits = torch.cat(
-                [curr_target_logits.unsqueeze(0), target_out_logits[0, :, :]], dim=0
-            )
-
-            if temperature > 0.0:
-                all_target_probs = logits_to_probs(all_target_logits, temperature=temperature, top_p=top_p)
-            else:
-                all_target_probs = all_target_logits
-            all_target_probs = all_target_probs.to(self.draft_device)
 
             # -----------------------------------------------------------------
             # Phase C: Exact Lossless Rejection Sampling (Leviathan et al.)
             # -----------------------------------------------------------------
-            accepted_in_round: List[int] = []
-            rejection_occurred = False
-            replacement_token = None
+            num_accepted_draft = 0
+            next_token: Optional[int] = None
 
             if temperature <= 0.0:
                 # Deterministic Greedy Verification
-                for i in range(actual_draft_len):
-                    target_greedy_tok = int(torch.argmax(all_target_probs[i]).item())
-                    if target_greedy_tok == draft_tokens[i]:
-                        accepted_in_round.append(draft_tokens[i])
-                    else:
-                        rejection_occurred = True
-                        replacement_token = target_greedy_tok
-                        break
-
-                if not rejection_occurred:
-                    # All K accepted! Sample bonus token from position K
-                    bonus_token = int(torch.argmax(all_target_probs[actual_draft_len]).item())
-                    accepted_in_round.append(bonus_token)
-                else:
-                    accepted_in_round.append(replacement_token)
-
+                target_greedy = torch.argmax(target_logits, dim=-1).tolist()
+                while (
+                    num_accepted_draft < len(draft_tokens)
+                    and draft_tokens[num_accepted_draft] == target_greedy[num_accepted_draft]
+                ):
+                    num_accepted_draft += 1
+                next_token = target_greedy[num_accepted_draft]
             else:
                 # Stochastic Rejection Sampling with Residual Resampling
-                for i in range(actual_draft_len):
-                    tok = draft_tokens[i]
-                    p_val = all_target_probs[i, tok].item()
-                    q_val = draft_probs_tensor[i, tok].item()
+                target_probs = logits_to_probs(target_logits, temperature=temperature, top_p=top_p)
+                target_probs = target_probs.to(self.draft_device)
 
-                    alpha = min(1.0, p_val / max(q_val, 1e-12))
-                    r = torch.rand(1).item()
+                for tok, q in zip(draft_tokens, draft_probs_list, strict=True):
+                    p = target_probs[num_accepted_draft]
+                    alpha = min(1.0, p[tok].item() / max(q[tok].item(), 1e-12))
+                    if torch.rand(1).item() < alpha:
+                        num_accepted_draft += 1
+                        continue
 
-                    if r < alpha:
-                        accepted_in_round.append(tok)
-                    else:
-                        rejection_occurred = True
-                        # Resample from normalized positive residual: max(0, p(x) - q(x))
-                        residual = torch.clamp(all_target_probs[i] - draft_probs_tensor[i], min=0.0)
-                        res_sum = residual.sum().item()
-                        if res_sum > 1e-12:
-                            p_res = residual / res_sum
-                            replacement_token = int(torch.multinomial(p_res, num_samples=1).item())
-                        else:
-                            replacement_token = int(torch.multinomial(all_target_probs[i], num_samples=1).item())
-                        accepted_in_round.append(replacement_token)
-                        break
-
-                if not rejection_occurred:
-                    bonus_token = int(torch.multinomial(all_target_probs[actual_draft_len], num_samples=1).item())
-                    accepted_in_round.append(bonus_token)
-
-            # Count accepted draft tokens
-            num_accepted_draft = len(accepted_in_round) - 1 if rejection_occurred else actual_draft_len
-            total_accepted += num_accepted_draft
-
-            # Append accepted tokens to generated sequence
-            for t_item in accepted_in_round:
-                generated_ids.append(t_item)
-                if len(generated_ids) >= max_new_tokens:
-                    break
-                if self.eos_token_id is not None and t_item == self.eos_token_id:
+                    # Resample from normalized positive residual: max(0, p(x) - q(x))
+                    residual = torch.clamp(p - q, min=0.0)
+                    res_sum = residual.sum().item()
+                    resample_probs = residual / res_sum if res_sum > 1e-12 else p
+                    next_token = int(torch.multinomial(resample_probs, num_samples=1).item())
                     break
 
-            if len(generated_ids) >= max_new_tokens or (
-                self.eos_token_id is not None and generated_ids[-1] == self.eos_token_id
-            ):
-                break
+                if next_token is None:
+                    # All drafts accepted: sample the bonus token from the target
+                    next_token = int(torch.multinomial(target_probs[num_accepted_draft], num_samples=1).item())
+
+            if draft_tokens:
+                num_speculative_rounds += 1
+                total_drafted += len(draft_tokens)
+                total_accepted += num_accepted_draft
+
+            new_tokens = draft_tokens[:num_accepted_draft] + [next_token]
+            if self.eos_token_id is not None and self.eos_token_id in new_tokens:
+                new_tokens = new_tokens[: new_tokens.index(self.eos_token_id) + 1]
+            generated_ids.extend(new_tokens)
+            sequence.extend(new_tokens)
 
             # -----------------------------------------------------------------
-            # Phase D: Stateful KV Cache Rollback & Synchronization
+            # Phase D: Stateful KV Cache Rollback
             # -----------------------------------------------------------------
-            # Rollback caches to prefix_len + num_accepted_draft
-            valid_prefix_len = base_len + num_accepted_draft
-            if valid_prefix_len >= self.max_seq_len:
-                break
-
+            # Keep the pending token and the accepted drafts; drop rejected drafts.
+            # next_token becomes the new pending token and is fed next round.
+            valid_prefix_len = base_len + 1 + num_accepted_draft
             target_cache = KVCacheManager.truncate_cache(target_cache, valid_prefix_len)
             draft_cache = KVCacheManager.truncate_cache(draft_cache, valid_prefix_len)
-
-            # Advance both models on the final token (bonus or replacement)
-            final_token = accepted_in_round[-1]
-            final_tensor = torch.tensor([[final_token]], dtype=torch.long, device=self.device)
-
-            target_out_final, target_cache = self._forward(self.target_model, final_tensor, target_cache)
-            if self.draft_model is self.target_model:
-                draft_out_final = target_out_final
-                draft_cache = copy.deepcopy(target_cache)
-            else:
-                draft_out_final, draft_cache = self._forward(self.draft_model, final_tensor, draft_cache)
-            target_forward_passes += 1
-
-            curr_target_logits = target_out_final[0, -1, :]
-            curr_draft_logits = draft_out_final[0, -1, :]
-
-        # Guarantee max_new_tokens bound
-        if len(generated_ids) > max_new_tokens:
-            generated_ids = generated_ids[:max_new_tokens]
 
         t_end = time.perf_counter()
         wall_time_s = max(1e-4, t_end - t_start)
@@ -430,6 +395,7 @@ def speculative_generate(
     confidence_threshold: Optional[float] = None,
     device: Optional[Union[str, torch.device]] = None,
     max_seq_len: int = 2048,
+    target_pad_to: int = 0,
 ) -> Dict[str, Any]:
     """
     Functional entry point for speculative decoding matching project spec.
@@ -440,6 +406,7 @@ def speculative_generate(
         tokenizer=tokenizer,
         device=device,
         max_seq_len=max_seq_len,
+        target_pad_to=target_pad_to,
     )
     return engine.generate(
         prompt=prompt,

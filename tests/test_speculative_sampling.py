@@ -127,20 +127,21 @@ def test_speculative_engine_stochastic_top_p_distribution():
             draft_model=draft_model,
             tokenizer=tokenizer,
             prompt=[1, 2],
-            max_new_tokens=1,
+            max_new_tokens=4,
             k=2,
             temperature=1.0,
             top_p=top_p,
             device="cpu",
         )
-        tok = res["generated_ids"][0]
-        counts[tok] += 1
+        # Token 0 comes straight from the target; later ones go through accept/reject/bonus.
+        for tok in res["generated_ids"][1:]:
+            counts[tok] += 1
 
     assert counts[2].item() == 0
     assert counts[3].item() == 0
     assert counts[4].item() == 0
-    empirical = counts.float() / trials
-    assert torch.allclose(empirical, expected, atol=0.045), (
+    empirical = counts.float() / counts.sum()
+    assert torch.allclose(empirical, expected, atol=0.03), (
         f"Stochastic speculative distribution mismatch: {empirical.tolist()} vs {expected.tolist()}"
     )
 
