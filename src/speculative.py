@@ -225,7 +225,9 @@ class SpeculativeEngine:
 
         # 2. Prefill Phase (Single forward pass on prompt for both models)
         target_logits, target_cache = self._target_forward(prompt_ids, None)
-        if self.draft_model is self.target_model:
+        if k <= 0:
+            draft_cache = None  # plain decoding: the draft model is never used
+        elif self.draft_model is self.target_model:
             draft_cache = copy.deepcopy(target_cache)
         else:
             _, draft_cache = self._forward(self.draft_model, self._to_tensor(prompt_ids), None)

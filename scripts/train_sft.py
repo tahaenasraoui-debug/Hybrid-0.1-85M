@@ -119,7 +119,7 @@ def collate_padded(batch, pad_id: int = 151643):
 def train_sft(
     target_name: str = "Qwen/Qwen2.5-0.5B-Instruct",
     data_path: str = None,
-    output_ckpt: str = "checkpoints_overnight/final_trained_draft_85m.pt",
+    output_ckpt: str = "checkpoints_sft/final_trained_draft_85m.pt",
     max_steps: int = 2500,
     batch_size: int = 4,
     grad_accum: int = 1,
@@ -266,7 +266,7 @@ def main():
         if args.save_dir:
             output_ckpt = os.path.join(args.save_dir, "final_trained_draft_85m.pt")
         else:
-            output_ckpt = "checkpoints_overnight/final_trained_draft_85m.pt"
+            output_ckpt = "checkpoints_sft/final_trained_draft_85m.pt"
 
     train_sft(
         target_name=args.target,
