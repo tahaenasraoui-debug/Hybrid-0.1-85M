@@ -1,269 +1,154 @@
 #!/usr/bin/env python3
 """
-Benchmarking Suite for Lossless Speculative Decoding vs. Autoregressive Baseline.
+Benchmark speculative decoding against plain decoding of the same target model.
 
-Measures:
-1. Plain Autoregressive Baseline (tokens/sec)
-2. Speculative Decoding (tokens/sec)
-3. Net Speedup (x, honestly reported)
-4. Draft Lookahead Length (k in {2, 3, 4, 5, 6})
-5. Empirical Token Acceptance Rate (alpha) and Mean Accepted Tokens per Step (tau)
-
-Outputs a clean Markdown table suitable for README.md.
+- Both modes run through SpeculativeEngine with the same target_pad_to, so the baseline
+  benefits from input padding too. Plain decoding is k=0: no drafting at all.
+- Modes are interleaved per prompt, so clock or temperature drift affects all of them.
+- Decoding is greedy and every speculative output is compared with the plain output.
+- Times include prompt processing.
 """
 
 import argparse
+import csv
 import os
+import random
 import sys
-import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Tuple
 
-# Ensure project root is in sys.path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
-
-from config import get_qwen_85m_config
-from model import SmallLLM
+from benchmarks.prompts import BENCHMARK_PROMPTS
+from speculative.loading import DEFAULT_TARGET, load_draft, load_target
 from src.speculative import SpeculativeEngine
 from train import get_compatible_device
 
-
-# Diverse benchmark prompts covering coding, reasoning, and instruction following
-BENCHMARK_PROMPTS = [
-    "Write a Python function to compute the Fibonacci sequence using memoization.",
-    "Explain the difference between synchronous and asynchronous execution in computer science.",
-    "Calculate the derivative of f(x) = 3*x^3 + 5*x^2 - 12*x + 7.",
-    "Summarize the core principles of the Theory of Relativity in simple terms.",
-    "Write an SQL query to find the top 5 highest-paid employees in each department.",
-    "Explain how a Transformer model uses Grouped Query Attention to save memory.",
-    "What are the main causes and effects of ocean acidification?",
-    "Write a recursive function to reverse a singly linked list in C++.",
-]
+BASELINE = "plain"
+UNPADDED = "plain, no padding"
+FIELDS = ["mode", "prompt", "tokens", "seconds", "drafted", "accepted", "rounds", "target_passes", "identical"]
 
 
-def run_plain_autoregressive_baseline(
-    target_model, tokenizer, prompts: List[str], max_new_tokens: int = 64, device: str = "cuda"
-) -> Dict[str, float]:
-    """Measures standard autoregressive baseline generation speed."""
-    print("\n--- Running Plain Autoregressive Baseline ---")
-    total_tokens = 0
-    total_time = 0.0
-
-    target_model.eval()
-
-    for i, p in enumerate(prompts):
-        messages = [{"role": "user", "content": p}]
-        try:
-            formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        except TypeError:
-            formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-
-        inputs = tokenizer(formatted, return_tensors="pt").to(device)
-        input_len = inputs["input_ids"].shape[1]
-
-        torch.cuda.synchronize() if device == "cuda" else None
-        t0 = time.perf_counter()
-
-        with torch.no_grad():
-            out = target_model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-            )
-
-        torch.cuda.synchronize() if device == "cuda" else None
-        t1 = time.perf_counter()
-
-        gen_tokens = out.shape[1] - input_len
-        total_tokens += gen_tokens
-        total_time += (t1 - t0)
-        print(f" Prompt {i+1}/{len(prompts)}: {gen_tokens} tokens in {t1 - t0:.2f}s ({gen_tokens / max(1e-4, t1 - t0):.1f} tok/s)")
-
-    baseline_speed = total_tokens / max(1e-4, total_time)
-    print(f"Baseline Throughput: {baseline_speed:.2f} tokens/sec")
-    return {"tokens_per_sec": baseline_speed, "total_tokens": total_tokens, "total_time": total_time}
+def run_one(engine: SpeculativeEngine, prompt_ids: List[int], k: int, max_tokens: int) -> Dict[str, Any]:
+    return engine.generate(prompt_ids, max_new_tokens=max_tokens, k=k, temperature=0.0)
 
 
-def run_speculative_benchmarks(
-    target_model,
-    draft_model,
-    tokenizer,
-    prompts: List[str],
-    k_values: Optional[List[int]] = None,
-    max_new_tokens: int = 64,
-    device: str = "cuda",
-) -> List[Dict[str, Any]]:
-    """Runs speculative decoding benchmarks across draft lookahead k values."""
-    if k_values is None:
-        k_values = [2, 3, 4, 5, 6]
-    engine = SpeculativeEngine(
-        target_model=target_model,
-        draft_model=draft_model,
-        tokenizer=tokenizer,
-        device=device,
-    )
-
-    results = []
-
-    for k in k_values:
-        print(f"\n--- Testing Speculative Decoding with Lookahead k={k} ---")
-        total_tokens = 0
-        total_drafted = 0
-        total_accepted = 0
-        total_time = 0.0
-        total_rounds = 0
-
-        for i, p in enumerate(prompts):
-            messages = [{"role": "user", "content": p}]
-            try:
-                formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-            except TypeError:
-                formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-
-            torch.cuda.synchronize() if device == "cuda" else None
-            t0 = time.perf_counter()
-
-            res = engine.generate(
-                prompt=formatted,
-                max_new_tokens=max_new_tokens,
-                k=k,
-                temperature=0.0,
-            )
-
-            torch.cuda.synchronize() if device == "cuda" else None
-            t1 = time.perf_counter()
-
-            gen_tokens = res["num_generated"]
-            total_tokens += gen_tokens
-            total_drafted += res["num_drafted"]
-            total_accepted += res["num_accepted"]
-            total_rounds += res["num_speculative_rounds"]
-            total_time += (t1 - t0)
-            print(f" k={k} | Prompt {i+1}/{len(prompts)}: {gen_tokens} tokens in {t1 - t0:.2f}s ({gen_tokens / max(1e-4, t1 - t0):.1f} tok/s, accepted: {res['num_accepted']}/{res['num_drafted']})", flush=True)
-
-        speed = total_tokens / max(1e-4, total_time)
-        alpha = (total_accepted / max(1, total_drafted)) * 100.0
-        tau = total_accepted / max(1, total_rounds)
-
-        print(f" k={k} Results: {speed:.2f} tok/s | Acceptance: {alpha:.1f}% | Tau: {tau:.2f} tok/step")
-        results.append({
-            "k": k,
-            "tokens_per_sec": speed,
-            "acceptance_rate": alpha,
-            "mean_accepted_tau": tau,
-            "total_tokens": total_tokens,
-            "total_time": total_time,
-        })
-
-    return results
+def speed(rows: List[Dict[str, Any]]) -> float:
+    return sum(r["tokens"] for r in rows) / sum(r["seconds"] for r in rows)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Benchmarking Suite for Speculative Decoding")
-    parser.add_argument("--target", type=str, default="Qwen/Qwen2.5-0.5B-Instruct", help="Target model identifier or path")
-    parser.add_argument("--checkpoint", type=str, default="./checkpoints_overnight/final_trained_draft_85m.pt", help="Path to 85M draft weights")
-    parser.add_argument("--max_tokens", type=int, default=64, help="Max tokens to generate per prompt")
-    parser.add_argument("--device", type=str, default=None, help="Device to benchmark on (cuda or cpu)")
-    parser.add_argument("--k_values", type=int, nargs="+", default=[2, 3, 4, 5, 6], help="List of lookahead k values")
-    parser.add_argument("--offline", action="store_true", help="Load models from local Hugging Face cache only")
+def bootstrap_speedup(
+    base: List[Dict[str, Any]], rows: List[Dict[str, Any]], samples: int = 2000, seed: int = 0
+) -> Tuple[float, float]:
+    """95% interval for the speedup, resampling prompts (paired by position)."""
+    rng = random.Random(seed)
+    n = len(rows)
+    ratios = []
+    for _ in range(samples):
+        idx = [rng.randrange(n) for _ in range(n)]
+        ratios.append(speed([rows[i] for i in idx]) / speed([base[i] for i in idx]))
+    ratios.sort()
+    return ratios[int(0.025 * samples)], ratios[int(0.975 * samples) - 1]
+
+
+def summarize(rows: List[Dict[str, Any]]) -> str:
+    """Build the Markdown results table. Each mode is compared on the prompts it ran."""
+    base_by_prompt = {r["prompt"]: r for r in rows if r["mode"] == BASELINE}
+    lines = [
+        "| Mode | Prompts | Tokens/s | Speedup (95% CI) | Acceptance | Accepted per round | Same output |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for mode in dict.fromkeys(r["mode"] for r in rows):
+        mode_rows = [r for r in rows if r["mode"] == mode]
+        base = [base_by_prompt[r["prompt"]] for r in mode_rows]
+        drafted = sum(r["drafted"] for r in mode_rows)
+        accepted = sum(r["accepted"] for r in mode_rows)
+        rounds = sum(r["rounds"] for r in mode_rows)
+        if mode == BASELINE:
+            ratio, same = "1.00x", "—"
+        else:
+            low, high = bootstrap_speedup(base, mode_rows)
+            ratio = f"{speed(mode_rows) / speed(base):.2f}x ({low:.2f}–{high:.2f})"
+            same = f"{sum(r['identical'] for r in mode_rows)}/{len(mode_rows)}"
+        lines.append(
+            f"| {mode} | {len(mode_rows)} | {speed(mode_rows):.2f} | {ratio} | "
+            f"{f'{accepted / drafted:.1%}' if drafted else '—'} | "
+            f"{f'{accepted / rounds:.2f}' if rounds else '—'} | {same} |"
+        )
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Benchmark speculative vs. plain decoding")
+    parser.add_argument("--target", type=str, default=DEFAULT_TARGET, help="Target model name or path")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Draft weights (default: download published)")
+    parser.add_argument("--max_tokens", type=int, default=128, help="Max new tokens per prompt")
+    parser.add_argument("--k_values", type=int, nargs="+", default=[2, 4], help="Draft lengths to test")
+    parser.add_argument("--num_prompts", type=int, default=len(BENCHMARK_PROMPTS), help="Use the first N prompts")
+    parser.add_argument("--target_pad_to", type=int, default=16, help="Pad target passes, baseline included (0 = off)")
+    parser.add_argument("--unpadded_prompts", type=int, default=0, help="Also time plain decoding unpadded on N prompts")
+    parser.add_argument("--device", type=str, default=None, help="cuda or cpu (default: auto)")
+    parser.add_argument("--offline", action="store_true", help="Use the local Hugging Face cache only")
+    parser.add_argument("--out_dir", type=str, default="results", help="Where to write the CSV and Markdown table")
     args = parser.parse_args()
 
-    local_only = args.offline or (os.environ.get("HF_HUB_OFFLINE") == "1")
+    from transformers import AutoTokenizer
+
+    local_only = args.offline or os.environ.get("HF_HUB_OFFLINE") == "1"
     device = args.device or str(get_compatible_device())
-    print("============================================================")
-    print("  Speculative Decoding Empirical Benchmarks")
-    print(f"  Target: {args.target} | Device: {device}")
-    print("============================================================")
+    print(f"Target: {args.target} | Device: {device} | Padding: {args.target_pad_to}", flush=True)
 
-    # 1. Load Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.target, trust_remote_code=True, local_files_only=local_only)
+    tokenizer = AutoTokenizer.from_pretrained(args.target, local_files_only=local_only)
+    target = load_target(args.target, device, local_only=local_only)
+    draft = load_draft(args.checkpoint, device, local_only=local_only)
+    engine = SpeculativeEngine(target, draft, tokenizer, device=device, target_pad_to=args.target_pad_to)
+    unpadded = SpeculativeEngine(target, draft, tokenizer, device=device)
 
-    # 2. Load Target Model (in 4-bit on CUDA to ensure resident VRAM < 2.8GB)
-    print("Loading Target Model...")
-    if device == "cuda":
-        try:
-            bnb_config = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
-            target_model = AutoModelForCausalLM.from_pretrained(
-                args.target, quantization_config=bnb_config, device_map="auto", local_files_only=local_only
-            )
-        except Exception:
-            target_model = AutoModelForCausalLM.from_pretrained(
-                args.target, torch_dtype=torch.float16, local_files_only=local_only
-            ).to(device)
-    else:
-        target_model = AutoModelForCausalLM.from_pretrained(
-            args.target, torch_dtype=torch.float32, local_files_only=local_only
-        ).to(device)
-    target_model.eval()
+    prompts = [
+        tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=True, add_generation_prompt=True)
+        for p in BENCHMARK_PROMPTS[: args.num_prompts]
+    ]
+    run_one(engine, prompts[0], k=max(args.k_values), max_tokens=8)  # warm-up
 
-    # 3. Load Custom 85M Draft Model
-    print("Loading Custom 85M Draft Model...")
-    draft_cfg = get_qwen_85m_config()
-    draft_model = SmallLLM(draft_cfg).to(device)
+    os.makedirs(args.out_dir, exist_ok=True)
+    rows: List[Dict[str, Any]] = []
+    with open(os.path.join(args.out_dir, "benchmark_runs.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        writer.writeheader()
+        for i, prompt_ids in enumerate(prompts):
+            jobs = [(BASELINE, engine, 0)] + [(f"speculative, k={k}", engine, k) for k in args.k_values]
+            if i < args.unpadded_prompts:
+                jobs.append((UNPADDED, unpadded, 0))
+            expected: List[int] = []
+            for mode, eng, k in jobs:
+                res = run_one(eng, prompt_ids, k, args.max_tokens)
+                if mode == BASELINE:
+                    expected = res["generated_ids"]
+                row = {
+                    "mode": mode,
+                    "prompt": i,
+                    "tokens": res["num_generated"],
+                    "seconds": round(res["wall_time_s"], 4),
+                    "drafted": res["num_drafted"],
+                    "accepted": res["num_accepted"],
+                    "rounds": res["num_speculative_rounds"],
+                    "target_passes": res["target_forward_passes"],
+                    "identical": int(res["generated_ids"] == expected),
+                }
+                rows.append(row)
+                writer.writerow(row)
+                f.flush()
+                print(
+                    f"[{i + 1}/{len(prompts)}] {mode}: {row['tokens'] / row['seconds']:.2f} tok/s "
+                    f"({row['tokens']} tokens, identical={bool(row['identical'])})",
+                    flush=True,
+                )
 
-    ckpt_path = args.checkpoint
-    if not os.path.exists(ckpt_path):
-        ckpt_path = "./checkpoints_overnight/latest_draft.pt"
-
-    if os.path.exists(ckpt_path):
-        print(f"Loading checkpoint from: {ckpt_path}")
-        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-        draft_model.load_state_dict(ckpt["model_state_dict"])
-    else:
-        print("Note: Checkpoint not found; using initialized weights for architecture benchmarking.")
-    draft_model.eval()
-
-    # 4. Measure Baseline
-    baseline = run_plain_autoregressive_baseline(
-        target_model, tokenizer, BENCHMARK_PROMPTS, max_new_tokens=args.max_tokens, device=device
-    )
-
-    # 5. Measure Speculative Across k in {2, 3, 4, 5, 6}
-    spec_results = run_speculative_benchmarks(
-        target_model,
-        draft_model,
-        tokenizer,
-        BENCHMARK_PROMPTS,
-        k_values=args.k_values,
-        max_new_tokens=args.max_tokens,
-        device=device,
-    )
-
-    # 6. Format Markdown Table
-    print("\n" + "=" * 70)
-    print("              EMPIRICAL BENCHMARK RESULTS")
-    print("=" * 70)
-
-    md_table = []
-    md_table.append("| Generation Mode | Draft Length ($k$) | Throughput (tok/s) | Net Speedup | Acceptance Rate ($\\alpha$) | Mean Accepted ($\\tau$) |")
-    md_table.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
-
-    b_speed = baseline["tokens_per_sec"]
-    md_table.append(f"| **Plain Baseline (Target Only)** | — | **{b_speed:.2f}** | 1.00× | — | — |")
-
-    for r in spec_results:
-        k = r["k"]
-        s = r["tokens_per_sec"]
-        speedup = s / max(1e-4, b_speed)
-        alpha = r["acceptance_rate"]
-        tau = r["mean_accepted_tau"]
-        md_table.append(
-            f"| **Speculative Decoding** | {k} | **{s:.2f}** | **{speedup:.2f}×** | {alpha:.1f}% | {tau:.2f} tok/step |"
-        )
-
-    table_str = "\n".join(md_table)
-    print("\n" + table_str + "\n")
-
-    # Save to results/benchmark_table.md
-    os.makedirs("results", exist_ok=True)
-    with open("results/benchmark_table.md", "w") as f:
-        f.write(table_str + "\n")
-    print("Saved benchmark table to results/benchmark_table.md")
+    table = summarize(rows)
+    with open(os.path.join(args.out_dir, "benchmark_table.md"), "w") as f:
+        f.write(table + "\n")
+    print("\n" + table)
 
 
 if __name__ == "__main__":
