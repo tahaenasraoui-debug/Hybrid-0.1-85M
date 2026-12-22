@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--k", type=int, default=5, help="Draft length K (default: 5)")
     parser.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0.0 for greedy)")
     parser.add_argument("--max_tokens", type=int, default=128, help="Max new tokens to generate")
+    parser.add_argument("--target_pad_to", type=int, default=0, help="Pad target passes to this many tokens; 16 avoids a slow 4-bit kernel on Pascal GPUs (0 = off)")
     parser.add_argument("--prompt", type=str, default="", help="Single prompt mode (leave empty for interactive chat)")
     args = parser.parse_args()
 
@@ -86,6 +87,7 @@ def main():
         draft_model=draft_model,
         tokenizer=tokenizer,
         device=device,
+        target_pad_to=args.target_pad_to,
     )
     print("\nEngine initialized and ready!")
 
