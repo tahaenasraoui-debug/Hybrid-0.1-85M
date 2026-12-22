@@ -5,28 +5,26 @@ Interactive Speculative Decoding Chat with Qwen + 85M Draft Model.
 Usage:
   python chat_speculative.py
   python chat_speculative.py --prompt "Why is the sky blue?"
-  python chat_speculative.py --target Qwen/Qwen2.5-0.5B-Instruct --k 5
+  python chat_speculative.py --target Qwen/Qwen2.5-0.5B-Instruct --k 4
 """
 
 import argparse
-import os
 import time
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+from transformers import AutoTokenizer
 
-from config import get_qwen_85m_config
-from model import SmallLLM
+from speculative.loading import DEFAULT_TARGET, load_draft, load_target
 from src.speculative import SpeculativeEngine
 from train import get_compatible_device
 
 
 def main():
     parser = argparse.ArgumentParser(description="Speculative Decoding Chat with Qwen and 85M Draft")
-    parser.add_argument("--target", type=str, default="Qwen/Qwen2.5-0.5B-Instruct", help="Target teacher model")
-    parser.add_argument("--checkpoint", type=str, default="./checkpoints_overnight/final_trained_draft_85m.pt", help="85M draft checkpoint")
-    parser.add_argument("--k", type=int, default=5, help="Draft length K (default: 5)")
+    parser.add_argument("--target", type=str, default=DEFAULT_TARGET, help="Target model")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Draft weights (default: download published)")
+    parser.add_argument("--k", type=int, default=2, help="Draft length K (default: 2)")
     parser.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0.0 for greedy)")
     parser.add_argument("--max_tokens", type=int, default=128, help="Max new tokens to generate")
+    parser.add_argument("--target_pad_to", type=int, default=16, help="Pad target passes to this many tokens; 16 avoids a slow 4-bit kernel on Pascal GPUs (0 = off)")
     parser.add_argument("--prompt", type=str, default="", help="Single prompt mode (leave empty for interactive chat)")
     args = parser.parse_args()
 
@@ -40,45 +38,13 @@ def main():
     print(f"\n[1/3] Loading Tokenizer ({args.target})...")
     tokenizer = AutoTokenizer.from_pretrained(args.target, trust_remote_code=True)
 
-    # 2. Load Target Model (Qwen)
+    # 2. Load Target Model (4-bit NF4 on GPU)
     print(f"[2/3] Loading Target Model ({args.target})...")
-    if device == "cuda":
-        try:
-            bnb_config = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
-            target_model = AutoModelForCausalLM.from_pretrained(
-                args.target,
-                quantization_config=bnb_config,
-                device_map="auto",
-            )
-        except Exception:
-            target_model = AutoModelForCausalLM.from_pretrained(
-                args.target,
-                torch_dtype=torch.float16,
-                low_cpu_mem_usage=True,
-            ).to(device)
-    else:
-        target_model = AutoModelForCausalLM.from_pretrained(
-            args.target,
-            torch_dtype=torch.float32,
-            low_cpu_mem_usage=True,
-        ).to(device)
-    target_model.eval()
+    target_model = load_target(args.target, device)
 
     # 3. Load Draft Model (85M)
-    print("[3/3] Loading 85M Draft Model...")
-    draft_cfg = get_qwen_85m_config()
-    draft_model = SmallLLM(draft_cfg).to(device)
-
-    if os.path.exists(args.checkpoint):
-        print(f" -> Found trained weights at {args.checkpoint}! Loading checkpoint...")
-        ckpt = torch.load(args.checkpoint, map_location=device)
-        draft_model.load_state_dict(ckpt["model_state_dict"])
-        step_num = ckpt.get("step", "unknown")
-        print(f" -> Checkpoint loaded successfully (Trained for {step_num} steps)!")
-    else:
-        print(f" -> Note: No checkpoint found at {args.checkpoint} yet. Using initialized weights.")
-
-    draft_model.eval()
+    print(f"[3/3] Loading 85M Draft Model ({args.checkpoint or 'published weights'})...")
+    draft_model = load_draft(args.checkpoint, device)
 
     # 4. Initialize Speculative Decoding Engine
     engine = SpeculativeEngine(
@@ -86,6 +52,7 @@ def main():
         draft_model=draft_model,
         tokenizer=tokenizer,
         device=device,
+        target_pad_to=args.target_pad_to,
     )
     print("\nEngine initialized and ready!")
 

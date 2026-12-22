@@ -333,7 +333,7 @@ int HybridInferenceEngine::forward_token(int token_id, bool compute_full_logits)
                 act_scores[t] = exp_val;
                 sum_exp += exp_val;
             }
-            float inv_sum = 1.0f / sum_exp;
+            float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
             for (int t = 0; t < total_kv_len; ++t) {
                 act_scores[t] *= inv_sum;
             }

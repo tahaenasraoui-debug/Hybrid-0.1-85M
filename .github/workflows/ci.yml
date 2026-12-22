@@ -35,5 +35,10 @@ jobs:
           make -C csrc
           PORTABLE=1 make -C csrc clean all
 
+      - name: Build Python C++ extension
+        run: |
+          python setup_cpp.py build_ext --inplace
+          python -c "import torch, hybrid_cpp"
+
       - name: Run pytest test suite
-        run: pytest -v
+        run: pytest -v -rs

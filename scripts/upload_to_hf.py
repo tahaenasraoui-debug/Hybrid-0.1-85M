@@ -24,13 +24,21 @@ if PROJECT_ROOT not in sys.path:
 
 from config import get_qwen_85m_config
 
+MODEL_CARD_TEMPLATE = os.path.join(PROJECT_ROOT, "scripts", "hf_model_card.md")
+# Describes the currently published checkpoint. Pass --training-summary for a new one,
+# and update the benchmark table in hf_model_card.md.
+PUBLISHED_TRAINING = (
+    "Supervised fine-tuning (cross-entropy) from scratch on about 67,000 Alpaca and Dolly "
+    "instruction pairs, 15,000 steps, final loss 1.01"
+)
+
 
 def upload(
     repo_id: str,
     checkpoint_path: str,
     token: Optional[str] = None,
     target_model: str = "Qwen/Qwen2.5",
-    training_summary: str = "Knowledge distillation (Full-Vocab Forward KL + CE) aligned to Qwen2.5",
+    training_summary: str = PUBLISHED_TRAINING,
 ):
     resolved_token = token or os.environ.get("HF_TOKEN")
     api = HfApi(token=resolved_token)
@@ -59,67 +67,11 @@ def upload(
     with open(config_file, "w") as f:
         json.dump(config_dict, f, indent=2)
 
-    # 2. Generate Model Card README.md for Hugging Face
-    hf_readme = """---
-language:
-- en
-- zh
-license: mit
-tags:
-- speculative-decoding
-- draft-model
-- qwen
-- small-llm
-- hybrid-0.1-85m
-pipeline_tag: text-generation
----
-
-# Hybrid-0.1-85M: Custom Speculative Draft Model for Qwen2.5
-
-**Hybrid-0.1-85M** is a custom ~85M parameter causal language model designed from scratch to serve as a high-speed **Speculative Draft Model** for the **Qwen2.5** family (`Qwen2.5-0.5B`, `Qwen2.5-1.5B`, and `Qwen2.5-7B`).
-
-When paired in a heterogeneous speculative decoding setup (running Hybrid-0.1-85M on GPU and Qwen2.5 on CPU/GPU), it delivers **2x–3x real-world acceleration** with 100% mathematical output fidelity.
-
-- **GitHub Repository & Code:** [https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M)
-
-## Architecture & Specifications
-- **Model Name:** Hybrid-0.1-85M
-- **Parameters:** ~85,000,000 (85M)
-- **Transformer Layers:** 5
-- **Hidden Dimension ($d_{\\text{model}}$):** 480
-- **Attention Heads:** 8 Query heads, 2 Key-Value heads (Grouped Query Attention)
-- **Activations:** SwiGLU (hidden_dim = 1280)
-- **Positional Encoding:** RoPE (Rotary Position Embeddings, theta = 1,000,000)
-- **Tokenizer:** Exact Qwen2.5 BPE (`vocab_size = 151,936`, tied embeddings)
-- **Training:** __TRAINING_SUMMARY__
-
-## Speculative Decoding Usage
-```python
-import torch
-from src.speculative import SpeculativeEngine
-from model import SmallLLM
-from config import get_qwen_85m_config
-from transformers import AutoTokenizer, AutoModelForCausalLM
-
-# 1. Load Tokenizer & Target
-tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-1.5B-Instruct")
-target_model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-1.5B-Instruct", torch_dtype=torch.float16, device_map="cuda")
-
-# 2. Load Hybrid-0.1-85M Draft Model
-draft_cfg = get_qwen_85m_config()
-draft_model = SmallLLM(draft_cfg).to("cuda")
-checkpoint = torch.load("final_trained_draft_85m.pt", map_location="cuda")
-draft_model.load_state_dict(checkpoint["model_state_dict"])
-draft_model.eval()
-
-# 3. Initialize Lossless Speculative Engine
-engine = SpeculativeEngine(target_model=target_model, draft_model=draft_model, tokenizer=tokenizer)
-output = engine.generate("Explain how quantum computing works.", k=4)
-print(output["text"])
-```
-"""
+    # 2. Fill in the model card
+    with open(MODEL_CARD_TEMPLATE, encoding="utf-8") as f:
+        hf_readme = f.read()
     hf_readme_file = os.path.join(PROJECT_ROOT, "HF_MODEL_CARD.md")
-    with open(hf_readme_file, "w") as f:
+    with open(hf_readme_file, "w", encoding="utf-8") as f:
         f.write(hf_readme.replace("__TRAINING_SUMMARY__", training_summary))
 
     print(f"\n[1/3] Uploading model checkpoint: {checkpoint_path}...")
@@ -187,7 +139,7 @@ def main():
     parser.add_argument(
         "--training-summary",
         type=str,
-        default="Knowledge distillation (Full-Vocab Forward KL + CE) aligned to Qwen2.5",
+        default=PUBLISHED_TRAINING,
         help="Short training description written to the Hugging Face model card",
     )
     args = parser.parse_args()
