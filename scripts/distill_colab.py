@@ -35,8 +35,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from config import ModelConfig, TrainingConfig, get_qwen_85m_config
 from model import SmallLLM
-from src.speculative import SpeculativeEngine
-from train import configure_optimizers, get_compatible_device, get_lr
+from speculative.engine import SpeculativeEngine
+from speculative.loading import get_compatible_device, load_checkpoint
+from train import configure_optimizers, get_lr
 
 EVAL_PROMPTS = [
     "Write a Python function to check if a number is prime.",
@@ -564,7 +565,7 @@ def _load_teacher_and_tokenizer(target_name: str, profile: Dict[str, Any]):
     precision = profile["precision"]
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(precision, torch.float32)
 
-    tokenizer = AutoTokenizer.from_pretrained(target_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(target_name)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id or 151643
 
@@ -579,14 +580,12 @@ def _load_teacher_and_tokenizer(target_name: str, profile: Dict[str, Any]):
             target_name,
             quantization_config=bnb_cfg,
             device_map="auto",
-            trust_remote_code=True,
         )
     else:
         teacher = AutoModelForCausalLM.from_pretrained(
             target_name,
             torch_dtype=dtype,
             low_cpu_mem_usage=True,
-            trust_remote_code=True,
         ).to(device)
 
     teacher.eval()
@@ -609,14 +608,14 @@ def _init_draft_weights(
 
     if resume and os.path.exists(latest_path):
         print(f"Resuming weights from: {latest_path}")
-        ckpt = torch.load(latest_path, map_location="cpu", weights_only=False)
+        ckpt = load_checkpoint(latest_path)
         unwrap_model(draft_model).load_state_dict(_extract_state_dict(ckpt))
         start_step = int(ckpt.get("step", 0))
         train_state = None
         best_agree = float(ckpt.get("top1_agree", 0.0))
         samples_seen = 0
         if os.path.exists(state_path):
-            train_state = torch.load(state_path, map_location="cpu", weights_only=False)
+            train_state = torch.load(state_path, map_location="cpu", weights_only=True)
             start_step = int(train_state.get("step", start_step))
             best_agree = float(train_state.get("best_agree", best_agree))
             samples_seen = int(train_state.get("samples_seen", 0))
@@ -625,7 +624,7 @@ def _init_draft_weights(
 
     if init_checkpoint and os.path.exists(init_checkpoint):
         print(f"Initializing draft weights from local checkpoint: {init_checkpoint}")
-        ckpt = torch.load(init_checkpoint, map_location="cpu", weights_only=False)
+        ckpt = load_checkpoint(init_checkpoint)
         unwrap_model(draft_model).load_state_dict(_extract_state_dict(ckpt))
         return 0, None, 0.0, 0
 
@@ -634,7 +633,7 @@ def _init_draft_weights(
 
         print(f"Downloading initial draft weights from HF: {init_from_hf}/{init_filename}")
         hf_path = hf_hub_download(repo_id=init_from_hf, filename=init_filename)
-        ckpt = torch.load(hf_path, map_location="cpu", weights_only=False)
+        ckpt = load_checkpoint(hf_path)
         unwrap_model(draft_model).load_state_dict(_extract_state_dict(ckpt))
         return 0, None, 0.0, 0
 
@@ -750,7 +749,7 @@ def distill_colab(
         max_seq_len=eff_seq,
         assistant_only=assistant_only,
         enable_thinking=enable_thinking,
-        seed=seed,
+        seed=seed + start_step,  # a resumed run continues with a new shuffle, not the same rows again
     )
     loader = DataLoader(
         dataset,
@@ -773,7 +772,8 @@ def distill_colab(
     state_path = os.path.join(output_dir, "training_state.pt")
 
     step = start_step
-    best_spec_alpha = -1.0
+    # Restored so that the first evaluation after a resume cannot replace a better checkpoint.
+    best_spec_alpha = -1.0 if train_state is None else float(train_state.get("best_spec_alpha", -1.0))
     last_metrics: Dict[str, float] = {"loss": 0.0, "kl_loss": 0.0, "ce_loss": 0.0, "top1_agree": 0.0}
     smooth_loss = 0.0
     smooth_kl = 0.0
@@ -793,7 +793,8 @@ def distill_colab(
                 "step": int(step),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
-                "best_agree": float(best_spec_alpha if best_spec_alpha >= 0 else best_agree),
+                "best_agree": float(best_agree),
+                "best_spec_alpha": float(best_spec_alpha),
                 "samples_seen": int(samples_seen),
             },
             state_path,
