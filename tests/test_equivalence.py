@@ -15,7 +15,7 @@ import torch
 from config import ModelConfig
 from model import SmallLLM
 from tokenizer import ByteTokenizer
-from src.speculative import speculative_generate, SpeculativeEngine
+from speculative.engine import speculative_generate, SpeculativeEngine
 from speculative.cache_manager import KVCacheManager
 
 

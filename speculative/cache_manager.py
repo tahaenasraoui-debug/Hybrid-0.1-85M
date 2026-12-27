@@ -1,107 +1,68 @@
-"""
-KV-Cache Manager for Speculative Decoding.
-Handles robust sequence length retrieval, truncation, and synchronization
-across Hugging Face DynamicCache and native PyTorch KV-cache structures.
-"""
+"""KV-cache length, rollback and selection for native SmallLLM caches and Hugging Face caches."""
 
-from typing import Any
+from typing import Any, Callable, List, Sequence
+
+import torch
 
 
 class KVCacheManager:
-    """Utilities to manage and truncate KV caches for draft and target models."""
+    """
+    Works on a list or tuple of (keys, values) pairs, or on a Hugging Face DynamicCache.
+    Every tensor is shaped (batch, heads, seq_len, head_dim).
+    """
 
     @staticmethod
     def get_seq_len(cache: Any) -> int:
-        """Returns the current sequence length in the cache."""
+        """Number of cached tokens."""
         if cache is None:
             return 0
-
-        # Hugging Face DynamicCache
         if hasattr(cache, "get_seq_length"):
-            try:
-                return cache.get_seq_length(0)
-            except Exception:
-                pass
+            return int(cache.get_seq_length())
+        if isinstance(cache, (list, tuple)):
+            return int(cache[0][0].shape[-2]) if cache else 0
+        raise TypeError(f"Unsupported KV cache type: {type(cache).__name__}")
 
-        if hasattr(cache, "layers") and len(cache.layers) > 0:
-            layer = cache.layers[0]
-            if hasattr(layer, "keys") and layer.keys is not None:
-                return layer.keys.shape[-2]
-            if hasattr(layer, "get_seq_length"):
-                return layer.get_seq_length()
-
-        if hasattr(cache, "key_cache") and len(cache.key_cache) > 0:
-            if cache.key_cache[0] is not None:
-                return cache.key_cache[0].shape[-2]
-
-        # Native list or tuple of (k, v) tuples: shape (batch, n_heads, seq_len, head_dim)
-        if isinstance(cache, (list, tuple)) and len(cache) > 0:
-            first_layer = cache[0]
-            if isinstance(first_layer, (list, tuple)) and len(first_layer) > 0:
-                k = first_layer[0]
-                if k is not None and hasattr(k, "shape") and len(k.shape) >= 3:
-                    return k.shape[-2]
-
-        return 0
+    @staticmethod
+    def _apply(cache: Any, new_len: int, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
+        """Replace every key and value tensor with fn(tensor)."""
+        if isinstance(cache, (list, tuple)):
+            return type(cache)((fn(k), fn(v)) for k, v in cache)
+        if hasattr(cache, "layers"):  # transformers >= 4.54
+            for layer in cache.layers:
+                layer.keys, layer.values = fn(layer.keys), fn(layer.values)
+            return cache
+        if hasattr(cache, "key_cache"):  # older transformers
+            cache.key_cache = [fn(k) for k in cache.key_cache]
+            cache.value_cache = [fn(v) for v in cache.value_cache]
+            if hasattr(cache, "_seen_tokens"):
+                cache._seen_tokens = new_len
+            return cache
+        raise TypeError(f"Unsupported KV cache type: {type(cache).__name__}")
 
     @staticmethod
     def truncate_cache(cache: Any, target_len: int) -> Any:
+        """Drop everything after the first target_len tokens. HF caches are changed in place."""
+        if target_len < 0:
+            raise ValueError("target_len must be >= 0.")
+        if KVCacheManager.get_seq_len(cache) <= target_len:
+            return cache
+        return KVCacheManager._apply(cache, target_len, lambda t: t[..., :target_len, :].contiguous())
+
+    @staticmethod
+    def select(cache: Any, prefix_len: int, offsets: Sequence[int]) -> Any:
         """
-        Truncates the cache down to target_len in-place or returns a truncated copy.
-        Guarantees no state leakage from rejected candidate tokens.
+        Keep the first prefix_len tokens, then the tokens at prefix_len + offset, in order.
+        This is how the accepted path of a token tree is pulled out of the cache.
         """
-        if cache is None or target_len < 0:
-            return cache
+        kept: List[int] = list(offsets)
+        new_len = prefix_len + len(kept)
+        if new_len > KVCacheManager.get_seq_len(cache):
+            raise ValueError("Cannot select more tokens than the cache holds.")
+        if kept == list(range(len(kept))):
+            return KVCacheManager.truncate_cache(cache, new_len)
 
-        current_len = KVCacheManager.get_seq_len(cache)
-        if current_len <= target_len:
-            return cache
+        def pick(t: torch.Tensor) -> torch.Tensor:
+            index = torch.tensor(kept, device=t.device) + prefix_len
+            return torch.cat([t[..., :prefix_len, :], t.index_select(-2, index)], dim=-2)
 
-        # Hugging Face DynamicCache (Transformers 4.36+ / 5.x)
-        # DynamicCache.crop(max_length: int) takes absolute target length (max_length >= 0).
-        if hasattr(cache, "crop"):
-            try:
-                cache.crop(target_len)
-                if KVCacheManager.get_seq_len(cache) == target_len:
-                    return cache
-            except Exception:
-                pass
-            try:
-                cache.crop(target_len - current_len)
-                if KVCacheManager.get_seq_len(cache) == target_len:
-                    return cache
-            except Exception:
-                pass
-
-        # Direct attribute manipulation fallback for HuggingFace DynamicCache
-        if hasattr(cache, "layers") and len(cache.layers) > 0:
-            for layer in cache.layers:
-                if hasattr(layer, "keys") and layer.keys is not None:
-                    layer.keys = layer.keys[..., :target_len, :].contiguous()
-                if hasattr(layer, "values") and layer.values is not None:
-                    layer.values = layer.values[..., :target_len, :].contiguous()
-            return cache
-
-        if hasattr(cache, "key_cache") and len(cache.key_cache) > 0:
-            for idx in range(len(cache.key_cache)):
-                if cache.key_cache[idx] is not None:
-                    cache.key_cache[idx] = cache.key_cache[idx][..., :target_len, :].contiguous()
-                if cache.value_cache[idx] is not None:
-                    cache.value_cache[idx] = cache.value_cache[idx][..., :target_len, :].contiguous()
-            return cache
-
-        # Native list or tuple of (k, v) tuples
-        if isinstance(cache, (list, tuple)):
-            new_cache = []
-            for item in cache:
-                if item is not None and isinstance(item, (list, tuple)) and len(item) == 2:
-                    k, v = item
-                    new_k = k[..., :target_len, :].contiguous()
-                    new_v = v[..., :target_len, :].contiguous()
-                    new_cache.append((new_k, new_v) if isinstance(item, tuple) else [new_k, new_v])
-                else:
-                    new_cache.append(item)
-            truncated = tuple(new_cache) if isinstance(cache, tuple) else new_cache
-            return truncated
-
-        return cache
+        return KVCacheManager._apply(cache, new_len, pick)

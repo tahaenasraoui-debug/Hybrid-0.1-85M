@@ -1,112 +1,105 @@
 #!/usr/bin/env python3
 """
-Interactive Speculative Decoding Chat with Qwen + 85M Draft Model.
+Chat with Qwen, sped up by the 85M draft model.
 
-Usage:
   python chat_speculative.py
   python chat_speculative.py --prompt "Why is the sky blue?"
-  python chat_speculative.py --target Qwen/Qwen2.5-0.5B-Instruct --k 4
+  python chat_speculative.py --target Qwen/Qwen2.5-0.5B-Instruct --temp 0.7
 """
 
 import argparse
-import time
-from transformers import AutoTokenizer
+from typing import Any, Dict, List
 
-from speculative.loading import DEFAULT_TARGET, load_draft, load_target
-from src.speculative import SpeculativeEngine
-from train import get_compatible_device
+from speculative.engine import SpeculativeEngine, TreeConfig
+from speculative.loading import DEFAULT_PAD, DEFAULT_TARGET, get_compatible_device, load_draft, load_target
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Speculative Decoding Chat with Qwen and 85M Draft")
-    parser.add_argument("--target", type=str, default=DEFAULT_TARGET, help="Target model")
-    parser.add_argument("--checkpoint", type=str, default=None, help="Draft weights (default: download published)")
-    parser.add_argument("--k", type=int, default=2, help="Draft length K (default: 2)")
-    parser.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0.0 for greedy)")
-    parser.add_argument("--max_tokens", type=int, default=128, help="Max new tokens to generate")
-    parser.add_argument("--target_pad_to", type=int, default=16, help="Pad target passes to this many tokens; 16 avoids a slow 4-bit kernel on Pascal GPUs (0 = off)")
-    parser.add_argument("--prompt", type=str, default="", help="Single prompt mode (leave empty for interactive chat)")
+class StreamPrinter:
+    """Prints text as tokens arrive, holding back characters that are still incomplete."""
+
+    def __init__(self, tokenizer: Any):
+        self.tokenizer = tokenizer
+        self.ids: List[int] = []
+        self.printed = 0
+
+    def __call__(self, tokens: List[int]) -> None:
+        self.ids.extend(tokens)
+        # A character whose bytes have not all arrived decodes to U+FFFD.
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=True).rstrip("\ufffd")
+        print(text[self.printed :], end="", flush=True)
+        self.printed = max(self.printed, len(text))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--target", default=DEFAULT_TARGET, help="Target model")
+    parser.add_argument("--checkpoint", default=None, help="Draft weights (default: download published)")
+    parser.add_argument("--k", type=int, default=None, help="Draft a chain of K tokens instead of a tree (0 = no drafting)")
+    parser.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0 = greedy)")
+    parser.add_argument("--top_p", type=float, default=1.0, help="Nucleus sampling threshold")
+    parser.add_argument("--seed", type=int, default=None, help="Seed for reproducible sampling")
+    parser.add_argument("--max_tokens", type=int, default=256, help="Max new tokens per reply")
+    parser.add_argument("--target_pad_to", type=int, default=DEFAULT_PAD, help="Pad target passes (0 = off)")
+    parser.add_argument("--prompt", default="", help="Answer one prompt and exit")
     args = parser.parse_args()
 
+    from transformers import AutoTokenizer
+
     device = str(get_compatible_device())
-    print("============================================================")
-    print(f"  Speculative Decoding Engine: 85M Draft Model + {args.target}")
-    print(f"  Device: {device} | Draft Window K = {args.k}")
-    print("============================================================")
-
-    # 1. Load Tokenizer
-    print(f"\n[1/3] Loading Tokenizer ({args.target})...")
-    tokenizer = AutoTokenizer.from_pretrained(args.target, trust_remote_code=True)
-
-    # 2. Load Target Model (4-bit NF4 on GPU)
-    print(f"[2/3] Loading Target Model ({args.target})...")
-    target_model = load_target(args.target, device)
-
-    # 3. Load Draft Model (85M)
-    print(f"[3/3] Loading 85M Draft Model ({args.checkpoint or 'published weights'})...")
-    draft_model = load_draft(args.checkpoint, device)
-
-    # 4. Initialize Speculative Decoding Engine
+    print(f"Loading {args.target} and the draft model on {device}...", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.target)
     engine = SpeculativeEngine(
-        target_model=target_model,
-        draft_model=draft_model,
-        tokenizer=tokenizer,
+        load_target(args.target, device),
+        load_draft(args.checkpoint, device),
+        tokenizer,
         device=device,
         target_pad_to=args.target_pad_to,
     )
-    print("\nEngine initialized and ready!")
+    drafting: Dict[str, Any] = {"tree": TreeConfig()} if args.k is None else {"k": args.k}
 
-    def run_generation(user_text: str):
-        messages = [{"role": "user", "content": user_text}]
-        formatted_prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-
-        print("\nThinking and generating...", flush=True)
-        t0 = time.perf_counter()
+    def reply(messages: List[Dict[str, str]]) -> str:
+        prompt_ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
         result = engine.generate(
-            prompt=formatted_prompt,
+            prompt_ids,
             max_new_tokens=args.max_tokens,
-            k=args.k,
             temperature=args.temp,
-            confidence_threshold=0.5,
+            top_p=args.top_p,
+            seed=args.seed,
+            on_tokens=StreamPrinter(tokenizer),
+            **drafting,
         )
-        total_time = result.get("wall_time_s", time.perf_counter() - t0)
+        print(
+            f"\n\n[{result['num_generated']} tokens, {result['tokens_per_sec']:.1f} tok/s, "
+            f"{result['num_generated'] / result['target_forward_passes']:.2f} tokens per target pass]"
+        )
+        return result["text"]
 
-        tokens_generated = result["num_generated"]
-        tok_per_sec = result["tokens_per_sec"]
-
-        print("-" * 60)
-        print("Response:")
-        print(result["text"])
-        print("-" * 60)
-        print("Speculative Decoding Stats:")
-        print(f" • Tokens Generated:     {tokens_generated} tokens")
-        print(f" • Total Time:           {total_time:.2f}s ({tok_per_sec:.1f} tok/s)")
-        print(f" • Verification Passes:  {result['target_forward_passes']}")
-        print(f" • Token Acceptance (τ): {result['mean_accepted_per_step']:.2f} tokens / verification step")
-        print(f" • Acceptance Rate:      {result['acceptance_rate'] * 100:.1f}%")
-        print("-" * 60 + "\n")
-
-    # Single prompt or interactive loop
     if args.prompt:
-        run_generation(args.prompt)
-    else:
-        print("Entering interactive mode. Type your message and hit Enter (or 'quit' to exit):")
-        while True:
+        reply([{"role": "user", "content": args.prompt}])
+        return
+
+    print("Type a message. /reset starts a new conversation, /quit exits.")
+    messages: List[Dict[str, str]] = []
+    while True:
+        try:
+            text = input("\nYou: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return
+        if text in ("/quit", "quit", "exit"):
+            return
+        if text == "/reset":
+            messages = []
+        elif text:
+            messages.append({"role": "user", "content": text})
             try:
-                user_input = input("\nYou: ").strip()
-                if not user_input:
-                    continue
-                if user_input.lower() in ("quit", "exit"):
-                    print("Goodbye!")
-                    break
-                run_generation(user_input)
-            except (KeyboardInterrupt, EOFError):
-                print("\nExiting.")
-                break
+                messages.append({"role": "assistant", "content": reply(messages)})
+            except ValueError as error:  # the conversation no longer fits in the context
+                print(f"{error} Use /reset to start again.")
+                messages.pop()
+            except KeyboardInterrupt:
+                print("\n[stopped]")
+                messages.pop()
 
 
 if __name__ == "__main__":

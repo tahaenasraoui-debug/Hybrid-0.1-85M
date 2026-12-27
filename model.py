@@ -99,6 +99,7 @@ class GroupedQueryAttention(nn.Module):
         sin: torch.Tensor,
         kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         batch_size, seq_len, _ = x.shape
 
@@ -132,19 +133,15 @@ class GroupedQueryAttention(nn.Module):
         past_len = kv_cache[0].shape[2] if kv_cache is not None else 0
         total_kv_len = k.shape[2]
 
-        if seq_len > 1:
+        is_causal = False
+        if attn_mask is None and seq_len > 1:
             if past_len == 0:
                 is_causal = True
-                attn_mask = None
             else:
-                is_causal = False
                 # Build causal mask when decoding multiple draft tokens with an existing KV cache
                 q_pos = torch.arange(seq_len, device=x.device).unsqueeze(1) + past_len
                 k_pos = torch.arange(total_kv_len, device=x.device).unsqueeze(0)
                 attn_mask = (k_pos <= q_pos)  # Shape: (seq_len, total_kv_len)
-        else:
-            is_causal = False
-            attn_mask = None
 
         dropout_p = self.dropout if self.training else 0.0
 
@@ -193,11 +190,12 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         # Pre-norm Self-Attention with residual connection
         normed_x = self.attn_norm(x)
         attn_out, new_kv_cache = self.attn(
-            normed_x, cos=cos, sin=sin, kv_cache=kv_cache, use_cache=use_cache
+            normed_x, cos=cos, sin=sin, kv_cache=kv_cache, use_cache=use_cache, attn_mask=attn_mask
         )
         x = x + attn_out
 
@@ -209,7 +207,7 @@ class TransformerBlock(nn.Module):
 
 class SmallLLM(nn.Module):
     """
-    Complete Causal Decoder-Only Transformer Language Model (1B - 5B parameters).
+    Causal decoder-only transformer language model.
     Features:
     - Root Mean Square Layer Normalization (RMSNorm)
     - Rotary Positional Embeddings (RoPE)
@@ -272,28 +270,37 @@ class SmallLLM(nn.Module):
         kv_caches: Optional[list] = None,
         use_cache: bool = False,
         start_pos: int = 0,
+        positions: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[list]]:
         """
         input_ids: (batch_size, seq_len)
         targets: Optional (batch_size, seq_len) for computing cross entropy loss
         start_pos: start index for RoPE positioning during KV-cached generation
+        positions: Optional (seq_len,) RoPE positions, replacing the contiguous range from start_pos
+        attn_mask: Optional boolean (seq_len, cached + seq_len) mask, True = attend, replacing the
+            causal mask. Together these two evaluate a token tree in one pass.
         """
         _, seq_len = input_ids.shape
+        last_pos = start_pos + seq_len - 1 if positions is None else int(positions.max())
+        if last_pos >= self.config.max_seq_len:
+            raise ValueError(f"Position {last_pos} is outside the model's context of {self.config.max_seq_len} tokens.")
 
         h = self.tok_embeddings(input_ids)
 
         # Slice RoPE frequencies for current positions
-        cos = self.cos_cached[start_pos : start_pos + seq_len]
-        sin = self.sin_cached[start_pos : start_pos + seq_len]
+        index = slice(start_pos, start_pos + seq_len) if positions is None else positions
+        cos = self.cos_cached[index]
+        sin = self.sin_cached[index]
 
-        new_kv_caches = [] if use_cache else None
+        new_kv_caches: Optional[list] = [] if use_cache else None
 
         for i, layer in enumerate(self.layers):
             layer_cache = kv_caches[i] if kv_caches is not None else None
             h, new_cache = layer(
-                h, cos=cos, sin=sin, kv_cache=layer_cache, use_cache=use_cache
+                h, cos=cos, sin=sin, kv_cache=layer_cache, use_cache=use_cache, attn_mask=attn_mask
             )
-            if use_cache:
+            if new_kv_caches is not None:
                 new_kv_caches.append(new_cache)
 
         h = self.norm(h)

@@ -9,11 +9,8 @@ import torch
 from config import ModelConfig
 from model import SmallLLM
 from tokenizer import ByteTokenizer
-from speculative import SpeculativeDecodingEngine
-
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:speculative.engine.SpeculativeDecodingEngine is deprecated:DeprecationWarning"
-)
+from speculative import SpeculativeEngine
+from tests.test_target_passes import randomize
 
 
 def autoregressive_target_generate(
@@ -58,9 +55,9 @@ def setup_models():
         n_kv_heads=2,
         hidden_dim=512,
         max_seq_len=256,
-        tie_embeddings=True,
+        tie_embeddings=False,
     )
-    target_model = SmallLLM(target_cfg)
+    target_model = randomize(SmallLLM(target_cfg), seed=0, std=0.3)
 
     # Draft model: 2 layers, hidden dim 128 (different capacity)
     draft_cfg = ModelConfig(
@@ -71,9 +68,9 @@ def setup_models():
         n_kv_heads=2,
         hidden_dim=256,
         max_seq_len=256,
-        tie_embeddings=True,
+        tie_embeddings=False,
     )
-    draft_model = SmallLLM(draft_cfg)
+    draft_model = randomize(SmallLLM(draft_cfg), seed=1, std=0.3)
 
     return target_model, draft_model, tokenizer
 
@@ -91,7 +88,7 @@ def test_greedy_lossless_equivalence(setup_models):
         "Once upon a time in a land far away",
     ]
 
-    engine = SpeculativeDecodingEngine(
+    engine = SpeculativeEngine(
         draft_model=draft_model,
         target_model=target_model,
         tokenizer=tokenizer,
@@ -111,7 +108,7 @@ def test_greedy_lossless_equivalence(setup_models):
         result = engine.generate(
             prompt=prompt_ids,
             max_new_tokens=max_tokens,
-            K=4,
+            k=4,
             temperature=0.0,
         )
         speculative_tokens = result["generated_ids"]
@@ -130,7 +127,7 @@ def test_greedy_lossless_equivalence(setup_models):
 def test_edge_case_varying_k(setup_models):
     """Verifies correctness across different draft lengths K in {1, 3, 5, 8}."""
     target_model, draft_model, tokenizer = setup_models
-    engine = SpeculativeDecodingEngine(
+    engine = SpeculativeEngine(
         draft_model=draft_model,
         target_model=target_model,
         tokenizer=tokenizer,
@@ -143,7 +140,7 @@ def test_edge_case_varying_k(setup_models):
     )
 
     for k_val in [1, 2, 3, 5, 7]:
-        res = engine.generate(prompt=prompt_ids, max_new_tokens=20, K=k_val, temperature=0.0)
+        res = engine.generate(prompt=prompt_ids, max_new_tokens=20, k=k_val, temperature=0.0)
         assert res["generated_ids"] == expected_tokens, f"Failed at K={k_val}"
 
 
@@ -153,7 +150,7 @@ def test_cache_slicing_integrity(setup_models):
     phantom keys or corrupt position IDs.
     """
     target_model, draft_model, tokenizer = setup_models
-    engine = SpeculativeDecodingEngine(
+    engine = SpeculativeEngine(
         draft_model=draft_model,
         target_model=target_model,
         tokenizer=tokenizer,
@@ -161,7 +158,7 @@ def test_cache_slicing_integrity(setup_models):
     )
 
     prompt_ids = tokenizer.encode("KV cache integrity verification", add_bos=True)
-    res = engine.generate(prompt=prompt_ids, max_new_tokens=15, K=5, temperature=0.0)
+    res = engine.generate(prompt=prompt_ids, max_new_tokens=15, k=5, temperature=0.0)
 
     # Verify that generation completed without shape or dimension errors
     assert len(res["generated_ids"]) == 15
