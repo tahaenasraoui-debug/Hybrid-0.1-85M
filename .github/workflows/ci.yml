@@ -6,39 +6,72 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint-build-test:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported transformers, whose KV cache has a different layout, and the newest.
+        transformers: ["4.48.0", "latest"]
+    name: test (transformers ${{ matrix.transformers }})
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v5
 
-      - name: Install dependencies (CPU PyTorch + project requirements)
+      - name: Install dependencies (CPU PyTorch)
         run: |
           uv pip install --system --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0"
           uv pip install --system -r requirements.txt
+          if [ "${{ matrix.transformers }}" != latest ]; then
+            uv pip install --system "transformers==${{ matrix.transformers }}"
+          fi
 
-      - name: Run Ruff lint check
+      - name: Lint
         run: uvx ruff check .
 
-      - name: Build standalone C++ inference binary
-        run: |
-          make -C csrc
-          PORTABLE=1 make -C csrc clean all
+      - name: Check types
+        run: uvx mypy --python-executable "$(which python)" --ignore-missing-imports speculative benchmarks/run_bench.py benchmarks/measure_costs.py chat_speculative.py model.py config.py
 
-      - name: Build Python C++ extension
+      - name: Build the C++ extension
         run: |
           python setup_cpp.py build_ext --inplace
           python -c "import torch, hybrid_cpp"
 
-      - name: Run pytest test suite
+      - name: Test
         run: pytest -v -rs
+
+  cpp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native and portable binaries
+        run: |
+          make -C csrc
+          PORTABLE=1 make -C csrc clean all
+
+      - name: Run under AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          python3 scripts/make_tiny_bin.py /tmp/tiny.bin
+          g++ -std=c++17 -O1 -g -fopenmp -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Wall -Wextra -Werror -Icsrc csrc/main.cpp csrc/engine.cpp -o /tmp/hybrid_asan
+          /tmp/hybrid_asan /tmp/tiny.bin
+          head -c 1000 /tmp/tiny.bin > /tmp/truncated.bin
+          if /tmp/hybrid_asan /tmp/truncated.bin; then exit 1; fi
