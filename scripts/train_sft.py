@@ -5,8 +5,10 @@ Fast SFT / Cross-Entropy Calibration for 85M Qwen Draft Model.
 Key Advantage:
 - Computes Cross-Entropy loss over the FULL 151,936 vocabulary, actively penalizing
   all 151k irrelevant tokens and forcing the model to predict real syntax, words, and code.
-- Runs at ~10-12 steps/sec on GTX 1050 (no teacher forward pass overhead).
-- 2,500 steps takes under 4 minutes and achieves 50%-75% speculative acceptance rates.
+- Needs no teacher forward pass, so it is much faster than distillation.
+
+This script trained the published checkpoint (15,000 steps). See the README for the
+acceptance rate it reaches.
 """
 
 import argparse

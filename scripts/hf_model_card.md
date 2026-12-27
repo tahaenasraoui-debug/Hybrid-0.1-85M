@@ -13,7 +13,7 @@ pipeline_tag: text-generation
 
 # Hybrid-0.1-85M
 
-An 85M-parameter draft model for speculative decoding with **Qwen2.5-1.5B-Instruct**. It proposes tokens that the larger model then checks, which speeds up generation without changing the larger model's greedy output.
+An 85M-parameter draft model for speculative decoding with **Qwen2.5-1.5B-Instruct**. It proposes tokens that the larger model then checks, without changing what the larger model writes.
 
 It is not useful as a chat model on its own.
 
@@ -21,18 +21,39 @@ Code, engine and benchmark: [github.com/tahaenasraoui-debug/Hybrid-0.1-85M](http
 
 ## Results
 
-GTX 1050 (3 GB), Qwen2.5-1.5B-Instruct in 4-bit NF4, draft model in FP16, greedy decoding, batch size 1, up to 128 new tokens per prompt, prompt processing included. All rows except the last pad target passes to 16 tokens.
+GTX 1050 (3 GB), Qwen2.5-1.5B-Instruct in 4-bit NF4, draft model in FP16, batch size 1, up to 128 new tokens per prompt, prompt processing included. Target passes are padded to 32 tokens, except where a row says otherwise.
 
-| Mode | Prompts | Tokens/s | Speedup (95% CI) | Drafts accepted | Accepted per round | Same output as plain |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Plain decoding | 40 | 3.94 | 1.00x | — | — | — |
-| **Speculative, k=2** | 40 | **4.86** | **1.23x** (1.19–1.27) | 22.6% | 0.45 | 40/40 |
-| Speculative, k=4 | 40 | 4.48 | 1.14x (1.08–1.20) | 13.0% | 0.50 | 40/40 |
-| Plain decoding, no padding | 4 | 2.93 | 0.68x | — | — | 3/4 |
+**Greedy, against padded plain decoding**
 
-Per-prompt data and the benchmark script are in the GitHub repository.
+| Mode | Prompts | Tokens/s | Speedup (95% CI) | Accepted per round | Same output |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain | 40 | 5.33 | 1.00x | — | — |
+| Chain, k=2 | 40 | 6.90 | 1.30x (1.26–1.34) | 0.45 | 40/40 |
+| **Tree** | 40 | 8.91 | **1.67x** (1.62–1.74) | 0.97 | 38/40 |
+| Plain, no padding | 4 | 2.93 | 0.55x (0.55–0.56) | — | 3/4 |
 
-Other target models have not been benchmarked.
+**Greedy, against plain decoding with unpacked weights**, which is faster because it avoids a slow bitsandbytes kernel
+
+| Mode | Prompts | Tokens/s | Speedup (95% CI) | Accepted per round | Same output |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain, unpacked weights | 10 | 9.31 | 1.00x | — | — |
+| **Tree** | 10 | 8.72 | 0.94x (0.90–0.98) | 0.94 | 10/10 |
+
+So on this GPU the draft model does not beat the fastest plain decoding. The [technical report](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/blob/main/docs/technical-report.md) explains why.
+
+**Sampling at temperature 0.7** (first 16 prompts, up to 96 tokens, same seed in every mode)
+
+| Mode | Prompts | Tokens/s | Speedup (95% CI) | Accepted per round | Same output |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain | 16 | 5.38 | 1.00x | — | — |
+| Chain, k=2 | 16 | 7.03 | 1.31x (1.24–1.38) | 0.47 | 0/16 |
+| **Tree** | 16 | 8.99 | **1.67x** (1.59–1.77) | 0.96 | 11/16 |
+
+Chains preserve the sampling distribution, not the text for a given seed. Trees should reproduce the text; the differences are FP16 rounding, and disappear when the target computes in 32-bit.
+
+This draft model works best with tree drafting, the engine's default in the chat and benchmark scripts: its first guess is right 34% of the time, but the right token is among its top 31 guesses 74% of the time (16 benchmark prompts).
+
+Per-prompt data and the benchmark script are in the GitHub repository. Other target models have not been benchmarked.
 
 ## Usage
 

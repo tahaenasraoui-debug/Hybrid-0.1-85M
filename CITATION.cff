@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: If you use this work, please cite it as below.
+title: "Hybrid-0.1-85M: a draft model and token-tree speculative decoding engine for Qwen2.5"
+type: software
+authors:
+  - given-names: Mohamed Taha
+    family-names: Enasraoui
+repository-code: https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M
+license: MIT

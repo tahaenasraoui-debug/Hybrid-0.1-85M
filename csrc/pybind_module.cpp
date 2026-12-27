@@ -2,10 +2,17 @@
 #include "engine.h"
 #include <memory>
 #include <chrono>
+#include <stdexcept>
 
 class PyHybridEngine {
 private:
     std::unique_ptr<HybridInferenceEngine> engine;
+
+    void require_loaded() const {
+        if (!engine->loaded) {
+            throw std::runtime_error("Model not loaded");
+        }
+    }
 
 public:
     PyHybridEngine() {
@@ -21,7 +28,9 @@ public:
     }
 
     void rollback_cache(int target_len) {
-        engine->rollback_cache(target_len);
+        if (!engine->rollback_cache(target_len)) {
+            throw std::invalid_argument("target_len must be between 0 and the current sequence length");
+        }
     }
 
     int get_seq_len() const {
@@ -29,13 +38,19 @@ public:
     }
 
     int forward_token(int token_id, bool compute_full_logits = false) {
-        return engine->forward_token(token_id, compute_full_logits);
+        require_loaded();
+        if (token_id < 0 || token_id >= static_cast<int>(engine->header.vocab_size)) {
+            throw std::invalid_argument("token_id is outside the vocabulary");
+        }
+        int next = engine->forward_token(token_id, compute_full_logits);
+        if (next < 0) {
+            throw std::runtime_error("The context is full");
+        }
+        return next;
     }
 
     torch::Tensor get_logits() {
-        if (!engine->loaded) {
-            throw std::runtime_error("Model not loaded");
-        }
+        require_loaded();
         int vocab_size = engine->header.vocab_size;
         auto options = torch::TensorOptions().dtype(torch::kFloat32);
         torch::Tensor t = torch::empty({vocab_size}, options);
@@ -44,11 +59,16 @@ public:
     }
 
     std::vector<int> speculate_k(const std::vector<int>& prefix_tokens, int k) {
+        require_loaded();
         return engine->speculate_k(prefix_tokens, k);
     }
 
-    // MLSys Microbenchmark helper
+    // Draft timing helper
     py::dict benchmark_draft_cycle(const std::vector<int>& prompt, int k, int num_trials) {
+        require_loaded();
+        if (prompt.empty() || k < 1 || num_trials < 1) {
+            throw std::invalid_argument("prompt must not be empty, and k and num_trials must be >= 1");
+        }
         engine->reset_cache();
         int cur_tok = -1;
         for (int tok : prompt) {

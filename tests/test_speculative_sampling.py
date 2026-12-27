@@ -1,6 +1,6 @@
 """
 Unit tests for stochastic speculative sampling, top-p filtering, engine guards,
-max_seq_len clamping, deprecation shim compatibility, and distillation loss wiring.
+max_seq_len clamping, and distillation loss wiring.
 """
 
 from types import SimpleNamespace
@@ -12,8 +12,6 @@ import torch.nn as nn
 from config import ModelConfig
 from model import SmallLLM
 import scripts.distill as distill_module
-from speculative.engine import SpeculativeDecodingEngine
-from speculative.rejection_sampler import RejectionSampler
 from src.speculative import (
     SpeculativeEngine,
     apply_top_p_filtering,
@@ -62,47 +60,12 @@ def test_apply_top_p_filtering_shapes_and_edge_cases():
     assert torch.allclose(filtered, expected, atol=1e-6)
     assert torch.isclose(filtered.sum(), torch.tensor(1.0))
 
-    # 2D batch support matches RejectionSampler.apply_top_p
+    # Rows of a batch are filtered independently
     probs_2d = torch.stack([probs_1d, torch.tensor([0.10, 0.60, 0.20, 0.05, 0.05])], dim=0)
     out_src = apply_top_p_filtering(probs_2d, 0.70)
-    out_sampler = RejectionSampler.apply_top_p(probs_2d, 0.70)
-    assert torch.allclose(out_src, out_sampler, atol=1e-6)
+    assert torch.allclose(out_src[0], expected, atol=1e-6)
+    assert torch.allclose(out_src[1], torch.tensor([0.0, 0.75, 0.25, 0.0, 0.0]), atol=1e-6)
     assert torch.allclose(out_src.sum(dim=-1), torch.ones(2))
-
-
-def test_stochastic_rejection_sampler_exact_distribution():
-    torch.manual_seed(1234)
-    target_probs_base = torch.tensor([0.45, 0.35, 0.10, 0.06, 0.04])
-    draft_probs_base = torch.tensor([0.15, 0.15, 0.40, 0.20, 0.10])
-    top_p = 0.70
-
-    target_probs = torch.stack([target_probs_base, target_probs_base], dim=0)
-    draft_probs = draft_probs_base.unsqueeze(0)
-    draft_nucleus = RejectionSampler.apply_top_p(draft_probs_base, top_p)
-    expected_target = RejectionSampler.apply_top_p(target_probs_base, top_p)
-
-    counts = torch.zeros(5, dtype=torch.long)
-    trials = 4000
-    for _ in range(trials):
-        d_tok = int(torch.multinomial(draft_nucleus, num_samples=1).item())
-        res = RejectionSampler.sample(
-            draft_tokens=[d_tok],
-            draft_probs=draft_probs,
-            target_probs=target_probs,
-            temperature=1.0,
-            top_p=top_p,
-        )
-        counts[res.accepted_tokens[0]] += 1
-
-    # Tokens outside target top_p nucleus must never be emitted
-    assert counts[2].item() == 0
-    assert counts[3].item() == 0
-    assert counts[4].item() == 0
-
-    empirical = counts.float() / trials
-    assert torch.allclose(empirical, expected_target, atol=0.035), (
-        f"Expected {expected_target.tolist()}, got {empirical.tolist()}"
-    )
 
 
 def test_speculative_engine_stochastic_top_p_distribution():
@@ -248,36 +211,6 @@ def test_speculative_engine_clamps_k_to_max_seq_len():
             max_seq_len=16,
         )
         assert 1 <= res["num_generated"] <= 10
-
-
-def test_deprecated_engine_shim_warns_and_preserves_keys():
-    torch.manual_seed(5)
-    cfg = ModelConfig(
-        vocab_size=64,
-        d_model=32,
-        n_layers=2,
-        n_heads=4,
-        n_kv_heads=2,
-        hidden_dim=64,
-        max_seq_len=32,
-        tie_embeddings=True,
-    )
-    target_model = SmallLLM(cfg).eval()
-    draft_model = SmallLLM(cfg).eval()
-    tokenizer = ByteTokenizer(vocab_size=64)
-
-    with pytest.warns(DeprecationWarning, match="SpeculativeDecodingEngine is deprecated"):
-        legacy_engine = SpeculativeDecodingEngine(
-            draft_model=draft_model,
-            target_model=target_model,
-            tokenizer=tokenizer,
-            device="cpu",
-        )
-    res = legacy_engine.generate(prompt=[1, 4, 8], max_new_tokens=6, K=3, temperature=0.0)
-    assert res["generated_text"] == res["text"]
-    assert res["mean_accepted_per_round"] == res["mean_accepted_per_step"]
-    assert pytest.approx(res["wall_time_ms"]) == res["wall_time_s"] * 1000.0
-    assert len(res["generated_ids"]) == 6
 
 
 def test_compute_distillation_loss_modes_and_wiring(monkeypatch, tmp_path):

@@ -277,6 +277,17 @@ def test_distill_colab_end_to_end_and_resume(monkeypatch, tmp_path):
     assert "model_state_dict" in loaded
     assert loaded["config_dict"]["vocab_size"] == tiny_cfg.vocab_size
 
+    # Pretend the first session found a much better model: the resumed one must not replace it.
+    state = torch.load(out_dir / "training_state.pt", weights_only=True)
+    state["best_spec_alpha"] = 2.0
+    torch.save(state, out_dir / "training_state.pt")
+    best_before = (out_dir / "best_draft_85m.pt").read_bytes()
+    seeds = []
+    real_stream = distill_colab.ColabKDStreamDataset
+    monkeypatch.setattr(
+        distill_colab, "ColabKDStreamDataset", lambda *a, **k: seeds.append(k["seed"]) or real_stream(*a, **k)
+    )
+
     # Resume for 2 more steps (to step 4)
     resumed_ckpt = distill_colab.distill_colab(
         target_name="dummy-1.5b",
@@ -296,6 +307,8 @@ def test_distill_colab_end_to_end_and_resume(monkeypatch, tmp_path):
     )
     loaded_resumed = torch.load(resumed_ckpt, map_location="cpu", weights_only=True)
     assert loaded_resumed["step"] == 4
+    assert (out_dir / "best_draft_85m.pt").read_bytes() == best_before
+    assert seeds == [42 + 2]  # the default seed plus the steps already done: new rows, not the same again
 
     metrics_lines = [
         json.loads(line)

@@ -2,65 +2,134 @@
 
 [![CI](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/actions/workflows/ci.yml/badge.svg)](https://github.com/tahaenasraoui-debug/Hybrid-0.1-85M/actions/workflows/ci.yml)
 
-An 85M-parameter draft model trained from scratch, and a speculative decoding engine written in plain PyTorch, that make **Qwen2.5-1.5B-Instruct** generate faster on a 3 GB laptop GPU without changing its greedy output.
+An 85M-parameter draft model trained from scratch, and a speculative decoding engine written in plain PyTorch, for running **Qwen2.5-1.5B-Instruct** on a 3 GB laptop GPU without changing what it writes.
 
-**1.23x faster than plain decoding on a GTX 1050**, averaged over 40 prompts, with identical output on every one.
+On a GTX 1050, drafting with token trees gives **1.67x** the speed of plain decoding with the same padding (95% interval 1.62 to 1.74, 40 prompts). But most of that gain is available **without** a draft model: a better kernel choice for single tokens makes plain decoding just as fast, and against that baseline the tree is slightly slower, at **0.94x** (0.90 to 0.98, 10 prompts). The [technical report](docs/technical-report.md) explains both results.
 
 Weights: [Tahary/Hybrid-0.1-85M](https://huggingface.co/Tahary/Hybrid-0.1-85M) on Hugging Face.
 
+## The idea
+
+Speculative decoding lets a small draft model guess ahead, and the large target model checks the guesses in one pass. This draft model is tiny, and its first guess is right only 34% of the time. That normally limits the speedup.
+
+Two measurements change the picture:
+
+- **The right token is usually among its guesses.** It is in the draft's top 31 choices 74% of the time.
+- **Checking 31 guesses costs less than checking 15.** On this GPU, the time of a 4-bit target pass is a staircase in the number of tokens (see [below](#why-every-pass-has-32-tokens)). A pass that has to be padded to 32 tokens anyway has 31 free slots.
+
+So instead of padding with zeros, the engine fills the slots with a tree of alternative continuations.
+
 ## How it works
 
-A small draft model guesses the next `k` tokens. The large target model checks all of them in one forward pass and keeps the ones it agrees with. When the guesses are good, one pass of the slow model yields several tokens.
+Each round in [`speculative/engine.py`](speculative/engine.py):
 
-Each round in [`src/speculative.py`](src/speculative.py):
+1. **Draft a tree.** The draft model scores the possible next tokens, then the tokens after the most promising ones. The 31 nodes with the highest path probability are kept ([`speculative/tree.py`](speculative/tree.py)).
+2. **Check it in one pass.** The target scores all nodes at once. An attention mask lets each node see only the text before it and its own ancestors, so each gets the same prediction as if it were alone.
+3. **Walk down.** The target picks its next token. If that token is a child of the current node, its prediction is already there, and the walk continues. If not, the round ends.
+4. **Clean up.** The accepted path is kept in both KV caches and everything else is dropped.
 
-1. **Draft.** The 85M model proposes up to `k` tokens, one at a time.
-2. **Verify.** The target runs once on the last emitted token plus the `k` drafts.
-3. **Accept or replace.** With greedy decoding, drafts are kept until the first one that differs from the target's choice. With sampling, draft token `x` is accepted with probability `min(1, p(x) / q(x))`; on rejection, a replacement is drawn from the normalized `max(0, p - q)`. This is the method from [Leviathan et al. (2023)](https://arxiv.org/abs/2211.17192), and it preserves the target's distribution.
-4. **Roll back.** Rejected tokens are cut from both KV caches. The replacement (or bonus) token is fed with the next round's drafts, so a round never needs a second target pass.
+Every round emits at least one token, so even a useless draft model never needs more target passes than plain decoding.
 
-Every round produces at least one token, so even a useless draft model needs no more target passes than plain decoding.
+### Why the output does not change
+
+Every emitted token is chosen by the target, from its own prediction. The tree only decides whether the *next* prediction has already been computed. This holds for greedy decoding and for sampling, and it gives a strict test: with the same seed, tree drafting must produce exactly the same sampled text as plain decoding.
+
+This is exact in exact arithmetic. In FP16, a differently shaped pass rounds differently in the last bit, which can tip a near-tie the other way. This happened on 2 of 40 greedy prompts and 5 of 16 sampled ones, and went away in 32-bit (see [Benchmark](#benchmark)).
+
+### Chains
+
+`k=` drafts a single chain of tokens instead, the classic method. Sampling then uses the accept/reject rule of [Leviathan et al. (2023)](https://arxiv.org/abs/2211.17192), which preserves the target's distribution but not the text for a given seed.
+
+### Prior work
+
+The method is not new. [SpecInfer](https://arxiv.org/abs/2305.09781) introduced tree verification and describes this way of sampling, [EAGLE-2](https://arxiv.org/abs/2406.16858) grows and trims its trees by the same score, and [Sequoia](https://arxiv.org/abs/2402.12374) fits the tree to the measured pass times of the GPU. This project applies it to a case where the slots are already paid for.
 
 ## Benchmark
 
-GTX 1050 (3 GB), Qwen2.5-1.5B-Instruct in 4-bit NF4, draft model in FP16, greedy decoding, batch size 1, up to 128 new tokens per prompt, prompt processing included. All rows except the last pad target passes to 16 tokens.
+GTX 1050 (3 GB), Qwen2.5-1.5B-Instruct in 4-bit NF4, draft model in FP16, batch size 1, up to 128 new tokens per prompt, prompt processing included. Target passes are padded to 32 tokens, except where a row says otherwise.
 
-| Mode | Prompts | Tokens/s | Speedup (95% CI) | Drafts accepted | Accepted per round | Same output as plain |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Plain decoding | 40 | 3.94 | 1.00x | — | — | — |
-| **Speculative, k=2** | 40 | **4.86** | **1.23x** (1.19–1.27) | 22.6% | 0.45 | 40/40 |
-| Speculative, k=4 | 40 | 4.48 | 1.14x (1.08–1.20) | 13.0% | 0.50 | 40/40 |
-| Plain decoding, no padding | 4 | 2.93 | 0.68x | — | — | 3/4 |
+**Greedy, against padded plain decoding**
 
-At k=2, no prompt ran slower than plain decoding (range 1.02x to 1.71x). At k=4, 8 of the 40 did. The 40 prompts cover coding, reasoning, knowledge and writing. Per-prompt data is in [`benchmarks/results/`](benchmarks/results/gtx1050_qwen2.5-1.5b.csv).
+| Mode | Prompts | Tokens/s | Speedup (95% CI) | Accepted per round | Same output |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain | 40 | 5.33 | 1.00x | — | — |
+| Chain, k=2 | 40 | 6.90 | 1.30x (1.26–1.34) | 0.45 | 40/40 |
+| **Tree** | 40 | 8.91 | **1.67x** (1.62–1.74) | 0.97 | 38/40 |
+| Plain, no padding | 4 | 2.93 | 0.55x (0.55–0.56) | — | 3/4 |
 
-Reproduce it (this downloads the published draft weights):
+**Greedy, against plain decoding with unpacked weights** ([why this is faster](#why-every-pass-has-32-tokens))
+
+| Mode | Prompts | Tokens/s | Speedup (95% CI) | Accepted per round | Same output |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain, unpacked weights | 10 | 9.31 | 1.00x | — | — |
+| **Tree** | 10 | 8.72 | 0.94x (0.90–0.98) | 0.94 | 10/10 |
+
+**Sampling at temperature 0.7** (first 16 prompts, up to 96 tokens, same seed in every mode)
+
+| Mode | Prompts | Tokens/s | Speedup (95% CI) | Accepted per round | Same output |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plain | 16 | 5.38 | 1.00x | — | — |
+| Chain, k=2 | 16 | 7.03 | 1.31x (1.24–1.38) | 0.47 | 0/16 |
+| **Tree** | 16 | 8.99 | **1.67x** (1.59–1.77) | 0.96 | 11/16 |
+
+- The 40 prompts cover coding, reasoning, knowledge and writing. The tree settings were chosen on 12 other prompts and frozen before the first benchmark run.
+- Every prompt runs in every mode before the next one, in rotating order. The comparison with unpacked weights keeps the faster of two runs, because other programs disturbed it (details in the [report](docs/technical-report.md#5-results)).
+- The intervals resample prompts. They do not cover other GPUs or models.
+- Each of the 40 prompts ran faster with the tree than with padded plain decoding, from 1.41x to 2.37x. Plain decoding kept a steady speed throughout, and no other program used the GPU.
+- The two different greedy outputs are ties: the target's top two tokens had equal or neighbouring FP16 scores (28.219 and 28.203, 26.406 and 26.406). Plain decoding without padding also differs once.
+- With sampling, the tree should reproduce the plain text for the same seed, and did for 11 of 16 prompts. A chain matches only in distribution, so 0 of 16 is expected.
+- All 7 differing tree outputs, greedy and sampled, are caused by FP16 rounding: with the target computing in 32-bit, all 7 match plain decoding token for token.
+
+Per-prompt data is in [`benchmarks/results/`](benchmarks/results) (`gtx1050_qwen2.5-1.5b.csv` is an earlier version that padded to 16). To reproduce (this downloads the published draft weights):
 
 ```bash
-python benchmarks/run_bench.py --k_values 2 4 --unpadded_prompts 4
+python benchmarks/run_bench.py --k_values 2 --unpadded_prompts 4 --exclusive_gpu
+python benchmarks/run_bench.py --k_values 2 --num_prompts 16 --max_tokens 96 --temperature 0.7 --exclusive_gpu
+python benchmarks/run_bench.py --unpack --k_values --repeats 2 --cool_to 65 --exclusive_gpu
 ```
 
-### Why the inputs are padded
+### Why every pass has 32 tokens
 
-On the GTX 1050, bitsandbytes uses a much slower 4-bit kernel for short inputs. Measured on Qwen2.5-1.5B (4-bit, GTX 1050):
+The time of a 4-bit target pass on this GPU is a staircase:
 
 | Tokens in the pass | Time |
 | :---: | :---: |
-| 1 | 333 ms |
-| 5 | 1304 ms |
-| 16 | 217 ms |
-| 64 | 219 ms |
+| 1 | 343 ms |
+| 7 | 1798 ms |
+| 8 to 16 | 228 to 230 ms |
+| **17 to 32** | **175 to 188 ms** |
+| 33 to 64 | 257 to 270 ms |
 
-Verifying four drafts means a 5-token pass, which lands on the slow kernel and cancels the benefit of speculation. Padding every target pass to 16 tokens avoids it. The padding is dropped from the logits and the KV cache. It speeds up plain decoding too, which is why the baseline above also uses it.
+<sub>Qwen2.5-1.5B in 4-bit on a GTX 1050. Median of 21 passes in shuffled order with 100 tokens of context (`python benchmarks/measure_costs.py passes`).</sub>
 
-Padding is mathematically neutral, but it can switch the 4-bit kernel, and rounding differences can occasionally flip a close choice. One of the four unpadded runs above produced different text. Compare outputs only between runs with the same padding.
+Below 8 tokens, bitsandbytes uses its own slow kernel on this GPU. The steps above that come from PyTorch's ordinary FP16 multiply. Padding to 32 avoids both, and is masked and dropped from the results.
 
-Newer GPUs may not need this. Set `target_pad_to=0` to turn it off.
+For a single token there is a faster way: unpack the weights and multiply normally, which takes 108 ms. `unpack_weights` in [`speculative/loading.py`](speculative/loading.py) does this. It helps plain decoding only, because drafting always needs longer passes.
+
+Other GPUs have other steps, or none. Set `target_pad_to=0` to turn padding off; trees then have 15 nodes, or as many as you pass in `TreeConfig(budget=N)`.
+
+### What was tried and dropped
+
+Estimated on the 12 development prompts from recorded target output and measured pass times. The benchmark then came out about 5% lower for the chain and 6% lower for the tree:
+
+| Variant | Estimated tokens/s |
+| :--- | :---: |
+| Plain decoding | 5.33 |
+| Chain, k=2 | 7.28 |
+| Tree, 1 level | 8.84 |
+| **Tree, 2 levels** | **9.51** |
+| Tree, 4 levels | 9.08 |
+| Tree, 64-token passes | 6.87 |
+
+- **Correcting the draft's overconfidence** (it is right 59% of the time when it says 85%) made no difference to speed.
+- **Copying from earlier text** when the last words repeat would catch only 1 to 3% of the tokens the draft misses.
 
 ### Limits
 
+- On this GPU, the tree does not beat the fastest plain decoding. It would need more than 2.05 tokens per round, and returns 1.95.
 - The numbers are for one target model on one GPU. Other pairs have not been benchmarked.
-- The published draft model only partly matches the target, so most drafted tokens are rejected. At k=4 it averages 0.5 accepted tokens per round, which caps the speedup near 1.5x even if drafting were free. A better draft model is the main way to go faster.
+- Batch size is 1.
+- The draft model is still the bottleneck: about one drafted token is accepted per round.
 
 ## Quickstart
 
@@ -70,7 +139,8 @@ cd Hybrid-0.1-85M
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install -r requirements.txt
 
-python chat_speculative.py --prompt "Why is the sky blue?"
+python chat_speculative.py                                  # chat
+python chat_speculative.py --prompt "Why is the sky blue?"  # one answer
 ```
 
 GTX 10-series cards need a PyTorch build that still includes Pascal support, such as `torch==2.5.1` from the `cu121` index.
@@ -80,17 +150,21 @@ From Python:
 ```python
 from transformers import AutoTokenizer
 
-from speculative.loading import DEFAULT_TARGET, load_draft, load_target
-from src.speculative import SpeculativeEngine
+from speculative.engine import SpeculativeEngine, TreeConfig
+from speculative.loading import DEFAULT_PAD, DEFAULT_TARGET, load_draft, load_target
 
+tokenizer = AutoTokenizer.from_pretrained(DEFAULT_TARGET)
 engine = SpeculativeEngine(
     target_model=load_target(DEFAULT_TARGET, "cuda"),
     draft_model=load_draft(None, "cuda"),  # None downloads the published weights
-    tokenizer=AutoTokenizer.from_pretrained(DEFAULT_TARGET),
+    tokenizer=tokenizer,
     device="cuda",
-    target_pad_to=16,
+    target_pad_to=DEFAULT_PAD,
 )
-print(engine.generate("Explain how a refrigerator works.", k=2)["text"])
+prompt = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "How does a refrigerator work?"}], add_generation_prompt=True
+)
+print(engine.generate(prompt, tree=TreeConfig())["text"])
 ```
 
 ## Draft model
@@ -119,7 +193,7 @@ Two distillation scripts are included for training a better draft:
 
 [`csrc/`](csrc) is a standalone CPU implementation of the draft model with AVX2 and OpenMP. It is a side project: it runs only the draft model, and the benchmark above does not use it.
 
-It matches the PyTorch logits (checked in [`tests/test_cpp_engine.py`](tests/test_cpp_engine.py)). On an i5-9300H it took 23.8 ms per token, against 26.3 ms for PyTorch on the same CPU.
+It matches the PyTorch logits (checked in [`tests/test_cpp_engine.py`](tests/test_cpp_engine.py)). On an i5-9300H with turbo off it took 26.4 ms per token, against 34.3 ms for PyTorch (`python benchmarks/benchmark_systems.py`).
 
 ```bash
 python scripts/export_weights_bin.py --help   # convert a .pt checkpoint
@@ -136,7 +210,9 @@ uvx ruff check .
 pytest
 ```
 
-The tests check that greedy output matches plain decoding, that sampled tokens follow the target's distribution, that cache rollback leaves nothing behind, and that each round uses exactly one target pass. Tests that need Qwen or the trained weights are skipped when those files are missing.
+The tests check that greedy output matches plain decoding, that sampling follows the target's distribution, that a seeded tree reproduces plain sampling token for token, and that each round uses exactly one target pass. They were checked in turn by adding 48 deliberate bugs to the code, one at a time: each one makes a test fail.
+
+Tests that need Qwen or the trained weights are skipped when those files are missing.
 
 ## Contributing
 

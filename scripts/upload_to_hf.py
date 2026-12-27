@@ -15,7 +15,7 @@ import json
 import os
 import sys
 from typing import Optional
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, HfApi
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +46,7 @@ def upload(
     print(f"Creating / verifying Hugging Face repository: {repo_id}...")
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
 
-    # 1. Generate config.json for the model
+    # 1. Describe the architecture
     cfg = get_qwen_85m_config()
     config_dict = {
         "model_name": "Hybrid-0.1-85M",
@@ -63,51 +63,24 @@ def upload(
         "tie_embeddings": cfg.tie_embeddings,
         "target_model_family": target_model,
     }
-    config_file = os.path.join(PROJECT_ROOT, "config.json")
-    with open(config_file, "w") as f:
-        json.dump(config_dict, f, indent=2)
-
     # 2. Fill in the model card
     with open(MODEL_CARD_TEMPLATE, encoding="utf-8") as f:
-        hf_readme = f.read()
-    hf_readme_file = os.path.join(PROJECT_ROOT, "HF_MODEL_CARD.md")
-    with open(hf_readme_file, "w", encoding="utf-8") as f:
-        f.write(hf_readme.replace("__TRAINING_SUMMARY__", training_summary))
+        model_card = f.read().replace("__TRAINING_SUMMARY__", training_summary)
 
-    print(f"\n[1/3] Uploading model checkpoint: {checkpoint_path}...")
-    api.upload_file(
-        path_or_fileobj=checkpoint_path,
-        path_in_repo="final_trained_draft_85m.pt",
+    # One commit, so the published weights, config and card can never disagree.
+    print(f"Uploading {checkpoint_path}, config.json and the model card...")
+    api.create_commit(
         repo_id=repo_id,
         repo_type="model",
+        commit_message="Update weights, config and model card",
+        operations=[
+            CommitOperationAdd("final_trained_draft_85m.pt", checkpoint_path),
+            CommitOperationAdd("config.json", json.dumps(config_dict, indent=2).encode()),
+            CommitOperationAdd("README.md", model_card.encode()),
+        ],
     )
-    print(" -> Checkpoint uploaded successfully!")
 
-    print("[2/3] Uploading model config.json...")
-    api.upload_file(
-        path_or_fileobj=config_file,
-        path_in_repo="config.json",
-        repo_id=repo_id,
-        repo_type="model",
-    )
-    print(" -> config.json uploaded successfully!")
-
-    print("[3/3] Uploading Hugging Face Model Card...")
-    api.upload_file(
-        path_or_fileobj=hf_readme_file,
-        path_in_repo="README.md",
-        repo_id=repo_id,
-        repo_type="model",
-    )
-    print(" -> Model Card uploaded successfully!")
-
-    # Clean temporary files
-    if os.path.exists(config_file):
-        os.remove(config_file)
-    if os.path.exists(hf_readme_file):
-        os.remove(hf_readme_file)
-
-    print(f"\n[DONE] Deployment Complete! Your model is live at: https://huggingface.co/{repo_id}")
+    print(f"\nDone: https://huggingface.co/{repo_id}")
 
 
 def main():

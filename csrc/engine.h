@@ -142,10 +142,13 @@ struct KVCache {
     }
 
     // O(1) rollback for speculative decoding: zero copies, zero allocations
-    inline void rollback(int target_len) {
-        if (target_len >= 0 && target_len <= max_seq_len) {
-            seq_len = target_len;
+    // Only backwards: slots past seq_len hold nothing, or tokens that were already rejected.
+    inline bool rollback(int target_len) {
+        if (target_len < 0 || target_len > seq_len) {
+            return false;
         }
+        seq_len = target_len;
+        return true;
     }
 };
 
@@ -188,7 +191,8 @@ public:
     void free_buffers();
     bool load_from_binary(const std::string& bin_path);
     void reset_cache();
-    void rollback_cache(int target_len);
+    // Returns false, and changes nothing, unless 0 <= target_len <= get_seq_len()
+    bool rollback_cache(int target_len);
     int get_seq_len() const { return kv_cache.seq_len; }
 
     // Forward pass for a single token; updates KV cache at current seq_len
@@ -198,7 +202,8 @@ public:
     // Get logits for current token (size: vocab_size)
     const float* get_logits() const { return act_logits; }
 
-    // Speculate k candidate tokens from prompt or current state
+    // Feed prefix_tokens, then draft k tokens greedily. Returns fewer if the context fills up,
+    // and none, with the cache unchanged, if a prefix token is invalid or does not fit.
     std::vector<int> speculate_k(const std::vector<int>& prefix_tokens, int k);
 
     // Fast vector math helpers

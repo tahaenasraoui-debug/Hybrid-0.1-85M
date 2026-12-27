@@ -5,7 +5,8 @@ Distillation Pipeline for Custom 85M Draft Model aligned to Qwen.
 Key Requirements:
 1. Mode Consistency: Explicitly passes enable_thinking=False in apply_chat_template
    to eliminate distribution mismatch from reasoning blocks during drafting.
-2. Supports Forward KL Divergence, Reverse KL Divergence, and SFT (prompt-masked Cross-Entropy).
+2. Supports Forward KL Divergence, Reverse KL Divergence, and SFT (Cross-Entropy on the
+   teacher's top token). The loss covers every token, prompt included.
 3. Memory Guardrail: Uses 4-bit NF4 quantized teacher + 8-bit AdamW to train comfortably
    under 2.0 GB VRAM on a 3GB GPU.
 """
@@ -28,11 +29,11 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from config import get_qwen_85m_config
 from model import SmallLLM
-from train import get_compatible_device
+from speculative.loading import get_compatible_device
 
 
 class InstructionDataset(Dataset):
-    """Loads instruction dataset with prompt masking for SFT or KD."""
+    """Dolly and Alpaca conversations, formatted with the chat template."""
 
     def __init__(self, tokenizer: AutoTokenizer, max_seq_len: int = 256, enable_thinking: bool = False):
         self.tokenizer = tokenizer
@@ -174,7 +175,7 @@ def distill(
     device = str(get_compatible_device())
     print(f"=== Running Distillation Pipeline ({loss_type}) on {device} ===")
 
-    tokenizer = AutoTokenizer.from_pretrained(target_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(target_name)
 
     # 4-bit Quantized Teacher for 3GB VRAM
     if device == "cuda":

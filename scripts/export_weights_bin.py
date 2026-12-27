@@ -12,8 +12,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-import torch
 from config import ModelConfig, get_qwen_85m_config
+from speculative.loading import load_checkpoint
 
 
 def export_checkpoint_to_bin(
@@ -22,12 +22,12 @@ def export_checkpoint_to_bin(
     config: Optional[ModelConfig] = None,
 ):
     print(f"Loading checkpoint from: {checkpoint_path}")
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+    ckpt = load_checkpoint(checkpoint_path)
+    state_dict = ckpt["model_state_dict"]
 
     if config is not None:
         cfg = config
-    elif isinstance(ckpt, dict) and isinstance(ckpt.get("config"), ModelConfig):
+    elif isinstance(ckpt.get("config"), ModelConfig):
         cfg = ckpt["config"]
     else:
         cfg = get_qwen_85m_config()

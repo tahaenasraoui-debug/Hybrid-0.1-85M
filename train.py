@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader
 from config import TrainingConfig, get_gtx1050_config
 from dataset import SyntheticDataset
 from model import SmallLLM
+from speculative.loading import get_compatible_device
 
 
 def configure_optimizers(model: SmallLLM, weight_decay: float, learning_rate: float, betas=(0.9, 0.95)):
@@ -61,20 +62,6 @@ def get_lr(step: int, config: TrainingConfig) -> float:
     assert 0.0 <= decay_ratio <= 1.0
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return config.min_learning_rate + coeff * (config.learning_rate - config.min_learning_rate)
-
-
-def get_compatible_device() -> torch.device:
-    """Checks if CUDA is available AND supported by the installed PyTorch build."""
-    if torch.cuda.is_available():
-        try:
-            # Test a small tensor operation to verify kernel support (e.g. avoiding sm_61 issues on cu130)
-            t = torch.zeros(1, device="cuda")
-            _ = t + 1
-            return torch.device("cuda")
-        except Exception as e:
-            print(f"CUDA device detected but unsupported by current PyTorch binary ({e}). Falling back to CPU.")
-            return torch.device("cpu")
-    return torch.device("cpu")
 
 
 def train(

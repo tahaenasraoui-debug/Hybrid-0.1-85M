@@ -29,6 +29,29 @@ float* alloc_and_read(std::ifstream& file, size_t num_floats) {
     return ptr;
 }
 
+// Exact file size for a header, or 0 if the header is not plausible. Checking this before
+// allocating means a corrupt file is rejected instead of exhausting memory.
+uint64_t expected_file_size(const ModelHeader& h) {
+    const uint64_t max_dim = 1u << 24;
+    for (uint64_t dim : {h.vocab_size, h.d_model, h.n_layers, h.n_heads, h.n_kv_heads, h.head_dim,
+                         h.hidden_dim, h.max_seq_len}) {
+        if (dim == 0 || dim > max_dim) {
+            return 0;
+        }
+    }
+    if (h.n_heads % h.n_kv_heads != 0 || h.head_dim % 2 != 0 || h.tie_embeddings > 1) {
+        return 0;
+    }
+    const long double d = h.d_model;
+    const long double heads = static_cast<long double>(h.n_heads) * h.head_dim;
+    const long double kv_heads = static_cast<long double>(h.n_kv_heads) * h.head_dim;
+    const long double layer = 2 * d + 2 * heads * d + 2 * kv_heads * d + 3 * d * h.hidden_dim;
+    const long double embed = static_cast<long double>(h.vocab_size) * d;
+    const long double floats = embed * (h.tie_embeddings ? 1 : 2) + layer * h.n_layers + d;
+    const long double bytes = floats * sizeof(float) + sizeof(ModelHeader);
+    return bytes < 1e15L ? static_cast<uint64_t>(bytes) : 0;
+}
+
 } // namespace
 
 HybridInferenceEngine::HybridInferenceEngine()
@@ -110,11 +133,17 @@ bool HybridInferenceEngine::load_from_binary(const std::string& bin_path) {
         std::cerr << "Invalid magic bytes in model header: " << std::hex << header.magic << std::dec << std::endl;
         return false;
     }
-    if (header.vocab_size == 0 || header.d_model == 0 || header.n_layers == 0 ||
-        header.n_heads == 0 || header.n_kv_heads == 0 || header.head_dim == 0 ||
-        header.hidden_dim == 0 || header.max_seq_len == 0 ||
-        (header.n_heads % header.n_kv_heads) != 0 || (header.head_dim % 2) != 0) {
+    const uint64_t expected_size = expected_file_size(header);
+    if (expected_size == 0) {
         std::cerr << "Invalid model dimensions in header" << std::endl;
+        return false;
+    }
+    file.seekg(0, std::ios::end);
+    const uint64_t actual_size = static_cast<uint64_t>(file.tellg());
+    file.seekg(sizeof(ModelHeader), std::ios::beg);
+    if (actual_size != expected_size) {
+        std::cerr << "Model file is " << actual_size << " bytes, but its header describes " << expected_size
+                  << std::endl;
         return false;
     }
 
@@ -237,8 +266,8 @@ void HybridInferenceEngine::reset_cache() {
     kv_cache.rollback(0);
 }
 
-void HybridInferenceEngine::rollback_cache(int target_len) {
-    kv_cache.rollback(target_len);
+bool HybridInferenceEngine::rollback_cache(int target_len) {
+    return kv_cache.rollback(target_len);
 }
 
 int HybridInferenceEngine::forward_token(int token_id, bool compute_full_logits) {
@@ -438,10 +467,14 @@ std::vector<int> HybridInferenceEngine::speculate_k(const std::vector<int>& pref
     std::vector<int> drafted;
     if (k <= 0) return drafted;
 
-    // Feed prefix prompt
+    const int start_len = kv_cache.seq_len;
     int next_tok = -1;
     for (int tok : prefix_tokens) {
         next_tok = forward_token(tok, false);
+        if (next_tok < 0) {
+            kv_cache.rollback(start_len);
+            return drafted;
+        }
     }
 
     if (next_tok < 0) return drafted;

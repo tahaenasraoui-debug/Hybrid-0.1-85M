@@ -27,8 +27,8 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "==========================================================" << std::endl;
-    std::cout << "  Hybrid-0.1-85M: C++ Speculative Inference Runtime" << std::endl;
-    std::cout << "  MLSys Zero-Copy KV-Cache & Micro-Kernel Benchmark" << std::endl;
+    std::cout << "  Hybrid-0.1-85M: C++ draft engine" << std::endl;
+    std::cout << "  Draft model benchmark" << std::endl;
     std::cout << "==========================================================" << std::endl;
 
     HybridInferenceEngine engine;
@@ -103,33 +103,9 @@ int main(int argc, char** argv) {
     std::cout << "Autoregressive Draft Latency: " << std::fixed << std::setprecision(2) << avg_latency << " ms/token" << std::endl;
     std::cout << "Draft Model Throughput:        " << std::fixed << std::setprecision(1) << throughput << " tokens/sec" << std::endl;
 
-    // Microbenchmark 2: KV-Cache Rollback Overhead
+    // Microbenchmark 2: Speculative Drafting & Rejection Cycles across Horizon k
     std::cout << "\n----------------------------------------------------------" << std::endl;
-    std::cout << "  Microbenchmark 2: KV-Cache Rollback Overhead (O(1))" << std::endl;
-    std::cout << "----------------------------------------------------------" << std::endl;
-
-    const int ROLLBACK_TRIALS = 10000;
-    int current_len = engine.get_seq_len();
-    int target_len = current_len - 4;
-
-    auto t_rb_start = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < ROLLBACK_TRIALS; ++i) {
-        engine.rollback_cache(target_len);
-        // Toggle target to prevent compiler optimization elision
-        target_len = (target_len == current_len - 4) ? current_len - 2 : current_len - 4;
-    }
-    auto t_rb_end = std::chrono::high_resolution_clock::now();
-    double total_rb_ns = std::chrono::duration<double, std::nano>(t_rb_end - t_rb_start).count();
-    double avg_rb_ns = total_rb_ns / ROLLBACK_TRIALS;
-
-    std::cout << "Rollback Trials:              " << ROLLBACK_TRIALS << std::endl;
-    std::cout << "Average Rollback Latency:     " << std::fixed << std::setprecision(2) << avg_rb_ns << " ns (" 
-              << std::setprecision(5) << avg_rb_ns / 1000.0 << " us)" << std::endl;
-    std::cout << "Allocation/Copy Overhead:     0 bytes (Zero-copy pointer rewind)" << std::endl;
-
-    // Microbenchmark 3: Speculative Drafting & Rejection Cycles across Horizon k
-    std::cout << "\n----------------------------------------------------------" << std::endl;
-    std::cout << "  Microbenchmark 3: Speculative Cycles (Draft + Rollback)" << std::endl;
+    std::cout << "  Microbenchmark 2: Speculative Cycles (Draft + Rollback)" << std::endl;
     std::cout << "----------------------------------------------------------" << std::endl;
     std::cout << "| Horizon (k) | Draft Latency (ms) | Rollback (us) | Total Cycle (ms) | Effective tok/s |" << std::endl;
     std::cout << "|:-----------:|:------------------:|:-------------:|:----------------:|:---------------:|" << std::endl;
@@ -155,7 +131,7 @@ int main(int argc, char** argv) {
             auto td1 = std::chrono::high_resolution_clock::now();
             total_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
-            // Simulate rejection of last token (rollback to base_seq + k - 1)
+            // Reject every drafted token
             auto tr0 = std::chrono::high_resolution_clock::now();
             engine.rollback_cache(base_seq);
             auto tr1 = std::chrono::high_resolution_clock::now();
